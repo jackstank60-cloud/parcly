@@ -157,13 +157,22 @@ class Package {
 
   static final RegExp _syntheticJdIdReg = RegExp(r'^JD_x[0-9a-f]{12}$');
 
-  /// 获取订单原始编号（去除平台前缀；京东 DOM 合成伪 ID 无真实订单号时返回空串）
+  /// 获取订单原始编号（去除平台前缀；京东 DOM 合成伪 ID 或抖音单号派生 ID 无真实订单号时返回空串）
   String get displayOrderSn {
     if (_syntheticJdIdReg.hasMatch(id)) return '';
     if (id.startsWith('PDD_')) return id.substring(4);
     if (id.startsWith('JD_')) return id.substring(3);
     if (id.startsWith('TB_')) return id.substring(3);
     if (id.startsWith('CN_')) return id.substring(3);
+    if (id.startsWith('DY_')) {
+      final rest = id.substring(3);
+      if (rest.startsWith('PICKUP_')) return '';
+      if (trackingNumber.trim().isNotEmpty &&
+          rest.toUpperCase() == trackingNumber.trim().toUpperCase()) {
+        return '';
+      }
+      return rest;
+    }
     return id;
   }
 
@@ -394,6 +403,7 @@ CourierType courierFromTrackingNumber(String trackingNo) {
   if (tn.startsWith('JD')) {
     return CourierType.jd;
   }
+  if (tn.startsWith('DPK')) return CourierType.db;
   if (tn.startsWith('ZTO') || tn.startsWith('ZTE')) return CourierType.zto;
   if (tn.startsWith('EA') || tn.startsWith('EB') || tn.startsWith('EY')) {
     return CourierType.ems;

@@ -10,6 +10,7 @@ import 'platform_connector.dart';
 import 'taobao_connector.dart';
 import 'jd_connector.dart';
 import 'pdd_connector.dart';
+import 'douyin_connector.dart';
 import '../storage/platform_auth_store.dart';
 import '../sync/sync_history_manager.dart';
 
@@ -45,9 +46,15 @@ class ConnectorManager {
         getActiveTrackingNumbers: () {
           final list = _ref.read(packageListProvider);
           return list
-              .where((p) =>
-                  p.status == PackageStatus.arrived &&
-                  !_shelfCodeReg.hasMatch(p.pickupCode.trim()))
+              .where((p) {
+                final missingShelf = !_shelfCodeReg.hasMatch(p.pickupCode.trim());
+                if (p.status == PackageStatus.arrived && missingShelf) return true;
+                // 抖音在途/派送包裹也纳入菜鸟驿站货架码补查池，到站后第一时间自动合并货架码
+                if (p.platform == 'douyin' && !p.status.isCompleted && missingShelf) {
+                  return true;
+                }
+                return false;
+              })
               .map((p) => p.trackingNumber.trim())
               .where((tn) => tn.isNotEmpty && !tn.contains('-'))
               .toList();
@@ -60,6 +67,10 @@ class ConnectorManager {
       JdH5Connector(),
       PddH5Connector(
         getLocalPackages: () => _ref.read(packageListProvider),
+      ),
+      DouyinConnector(
+        getLocalPackages: () => _ref.read(packageListProvider),
+        shouldForceRefetch: () => _forceRefetch,
       ),
     ]);
   }

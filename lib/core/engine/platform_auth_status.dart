@@ -40,6 +40,8 @@ String platformIssueKeyword(String platform) {
       return '京东';
     case 'pdd':
       return '拼多多';
+    case 'douyin':
+      return '抖音';
     default:
       return platform;
   }
@@ -105,6 +107,9 @@ String _platformFromKeyword(String keyword) {
       return 'jd';
     case '拼多多':
       return 'pdd';
+    case '抖音':
+    case '抖音商城':
+      return 'douyin';
     default:
       return keyword;
   }

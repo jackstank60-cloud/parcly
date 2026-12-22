@@ -14,6 +14,8 @@ IconData platformIcon(String platform) {
       return Icons.flash_on_rounded;
     case 'pdd':
       return Icons.local_fire_department_rounded;
+    case 'douyin':
+      return Icons.music_note_rounded;
     default:
       return Icons.store_rounded;
   }
@@ -27,6 +29,8 @@ Color platformBrandColor(String platform) {
       return const Color(0xFFE1251B);
     case 'pdd':
       return const Color(0xFFE02E24);
+    case 'douyin':
+      return const Color(0xFF161823);
     default:
       return Colors.grey;
   }
@@ -41,6 +45,8 @@ String platformSubtitle(String platform) {
       return '支持自营物流、便民柜自提码与在途配送';
     case 'pdd':
       return '内置登录免双端互踢，自动同步在途包裹与取件码';
+    case 'douyin':
+      return '支持订单页静默抓单、通知监听与复制单号自动追物流';
     default:
       return '';
   }

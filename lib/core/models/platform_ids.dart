@@ -6,6 +6,9 @@ library;
 /// 需求方不要各自硬编码平台列表：保活服务、同步历史统计、设置页都从这里取。
 const List<String> kPlatformIds = ['pdd', 'jd', 'taobao'];
 
+/// 端侧采集 + 运单追踪平台标识（不依赖 WebView Cookie 保活）
+const String kDouyinPlatformId = 'douyin';
+
 /// 平台中文显示名；未知平台回退为标识本身
 String platformDisplayName(String platform) {
   switch (platform) {
@@ -15,6 +18,8 @@ String platformDisplayName(String platform) {
       return '京东商城';
     case 'pdd':
       return '拼多多';
+    case 'douyin':
+      return '抖音商城';
     default:
       return platform;
   }
@@ -29,6 +34,8 @@ String platformShortName(String platform) {
       return '京东';
     case 'taobao':
       return '淘宝';
+    case 'douyin':
+      return '抖音';
     default:
       return platform;
   }

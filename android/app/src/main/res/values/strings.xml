@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="douyin_accessibility_label">Parcly 抖音包裹识别</string>
+    <string name="douyin_accessibility_description">仅在抖音及抖音商城订单/物流页面自动识别快递单号、商品名与取件码，全部数据仅保存在本机，不读取其他应用内容。</string>
+    <string name="douyin_notification_label">Parcly 快递通知同步</string>
+</resources>

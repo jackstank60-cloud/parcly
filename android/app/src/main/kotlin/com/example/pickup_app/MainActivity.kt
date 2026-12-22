@@ -1,9 +1,11 @@
 package com.example.pickup_app
 
+import android.content.ComponentName
 import android.content.Intent
 import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.TextUtils
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import io.flutter.embedding.android.FlutterActivity
@@ -14,6 +16,9 @@ import io.flutter.plugins.webviewflutter.WebViewFlutterAndroidExternalApi
 class MainActivity : FlutterActivity() {
     private val WEBVIEW_HOOK_CHANNEL = "com.example.pickup_app/webview_hook"
     private val POWER_CHANNEL = "com.example.pickup_app/power"
+    private val DOUYIN_CAPTURE_CHANNEL = "com.example.pickup_app/douyin_capture"
+
+    private var douyinChannel: MethodChannel? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -103,6 +108,139 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        // 抖音商城端侧采集通道：权限状态、系统设置跳转、开关配置与事件排空
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DOUYIN_CAPTURE_CHANNEL)
+        douyinChannel = channel
+        DouyinCaptureQueue.onPendingAvailable = {
+            runCatching { channel.invokeMethod("onPendingCapturesAvailable", null) }
+        }
+        channel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getPermissionsStatus" -> {
+                    result.success(
+                        mapOf(
+                            "accessibilityEnabled" to isDouyinAccessibilityEnabled(),
+                            "notificationListenerEnabled" to isNotificationListenerEnabled(),
+                            "overlayEnabled" to Settings.canDrawOverlays(this),
+                            "pendingCount" to DouyinCaptureQueue.pendingCount(this)
+                        )
+                    )
+                }
+                "updateCaptureConfig" -> {
+                    DouyinCaptureQueue.updateConfig(
+                        context = this,
+                        autoSilent = call.argument<Boolean>("autoSilent"),
+                        floatingBall = call.argument<Boolean>("floatingBall"),
+                        notificationCapture = call.argument<Boolean>("notificationCapture")
+                    )
+                    result.success(true)
+                }
+                "drainPendingCaptures" -> {
+                    result.success(DouyinCaptureQueue.drainAllJson(this))
+                }
+                "openAccessibilitySettings" -> {
+                    openSystemSettings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    result.success(true)
+                }
+                "openNotificationListenerSettings" -> {
+                    openSystemSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                    result.success(true)
+                }
+                "openOverlaySettings" -> {
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(intent)
+                    } catch (_: Throwable) {
+                        openSystemSettings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    }
+                    result.success(true)
+                }
+                "openDouyinApp" -> {
+                    result.success(launchDouyinMallOrApp())
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        DouyinCaptureQueue.onPendingAvailable = null
+        douyinChannel = null
+        super.onDestroy()
+    }
+
+    private fun openSystemSettings(action: String) {
+        try {
+            startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun isDouyinAccessibilityEnabled(): Boolean {
+        if (DouyinAccessibilityService.instance != null) return true
+        val expected = ComponentName(this, DouyinAccessibilityService::class.java).flattenToString()
+        val expectedShort = ComponentName(this, DouyinAccessibilityService::class.java).flattenToShortString()
+        val enabledServices = Settings.Secure.getString(
+            contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
+        ) ?: return false
+        val splitter = TextUtils.SimpleStringSplitter(':')
+        splitter.setString(enabledServices)
+        while (splitter.hasNext()) {
+            val s = splitter.next()
+            if (s.equals(expected, ignoreCase = true) || s.equals(expectedShort, ignoreCase = true)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isNotificationListenerEnabled(): Boolean {
+        if (DouyinNotificationListenerService.isConnected) return true
+        val flat = Settings.Secure.getString(
+            contentResolver,
+            "enabled_notification_listeners"
+        ) ?: return false
+        val expected = ComponentName(this, DouyinNotificationListenerService::class.java).flattenToString()
+        val expectedShort = ComponentName(this, DouyinNotificationListenerService::class.java).flattenToShortString()
+        return flat.split(':').any {
+            it.equals(expected, ignoreCase = true) || it.equals(expectedShort, ignoreCase = true)
+        }
+    }
+
+    private fun launchDouyinMallOrApp(): Boolean {
+        val preferredPackages = listOf(
+            "com.ss.android.ugc.livelite",  // 优先抖音商城版
+            "com.ss.android.ugc.aweme",     // 其次抖音主 App
+            "com.ss.android.ugc.aweme.lite" // 抖音极速版
+        )
+        for (pkg in preferredPackages) {
+            val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
+            if (launchIntent != null) {
+                return try {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(launchIntent)
+                    true
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+        }
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("snssdk1128://"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun isIgnoringBatteryOptimizations(): Boolean {
@@ -110,3 +248,4 @@ class MainActivity : FlutterActivity() {
         return pm.isIgnoringBatteryOptimizations(packageName)
     }
 }
+

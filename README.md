@@ -2,14 +2,16 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Android-7.0+-3DDC84?logo=android&logoColor=white" alt="Android" />
-  <img src="https://img.shields.io/badge/Flutter-3.38+-02569B?logo=flutter&logoColor=white" alt="Flutter" />
+  <img src="https://img.shields.io/badge/Flutter-3.50+-02569B?logo=flutter&logoColor=white" alt="Flutter" />
   <img src="https://img.shields.io/badge/Release-v1.0.0%2B31-00B578" alt="Version" />
   <img src="https://img.shields.io/badge/License-GPLv3-blue" alt="License" />
 </p>
 
+> **派生与修改说明（GPLv3）**：本仓库基于上游开源项目 [Granter-z/parcly](https://github.com/Granter-z/parcly)（GNU GPL v3.0）二次开发，保留完整原始提交历史与 GPLv3 许可证。主要修改（2026-12-22）：新增 **抖音商城** 包裹来源接入（剪贴板/手动导入、可选 Android 无障碍静默识别与悬浮球抓取、通知监听、菜鸟 MTOP / 快递100 轨迹刷新及菜鸟驿站货架码自动合并），并适配 Flutter 3.50+ / Gradle 9.3.1 构建环境。
+
 **打开一个 App，就知道哪些包裹到了、在哪个驿站、取件码是多少。**
 
-Parcly 聚合拼多多、京东、淘宝 / 天猫的真实物流，把「待取件」放在首页最显眼的位置——站在驿站或快递柜前，掏出手机几秒内就能看到取件码，不用再挨个打开电商 App 翻订单。
+Parcly 聚合拼多多、京东、淘宝 / 天猫以及**抖音商城**的真实物流，把「待取件」放在首页最显眼的位置——站在驿站或快递柜前，掏出手机几秒内就能看到取件码，不用再挨个打开电商 App 翻订单。
 
 数据只存在你的手机里，不上传任何服务器。
 
@@ -26,7 +28,11 @@ Parcly 聚合拼多多、京东、淘宝 / 天猫的真实物流，把「待取�
 
 ## 现在能做什么
 
-- **三平台聚合同步**：拼多多、京东、淘宝 / 天猫；手动同步或打开 App 时拉取在途与待取包裹。
+- **四平台聚合同步**：拼多多、京东、淘宝 / 天猫与**抖音商城**；手动同步或打开 App 时拉取在途与待取包裹。
+- **抖音商城混合导入（零登录要求）**：
+  - **零权限可用**：从抖音复制运单号/物流文案后切回 Parcly，首页自动弹出识别横幅一键导入，也支持在底部面板手动粘贴（顺丰单号可选填 4 位手机尾号）。
+  - **可选自动化**：按需在设置页开启 Android 无障碍服务（进入抖音订单/物流页自动静默抓取，可选开启右侧「抓」字悬浮球）与通知监听（捕获抖音发货/到站推送及驿站取件通知）。
+  - **持续物流与货架码合并**：在途包裹自动通过菜鸟 MTOP（已绑定淘宝时优先）或快递100 H5 离屏页面刷新轨迹；若包裹已到达菜鸟驿站，自动合并取件码到同一张抖音包裹卡片。
 - **待取件优先首页**：首页突出「待取件」与取件码；已完成订单收入二级列表，不抢视线。
 - **物流详情**：承运商、运单号、订单信息与完整转运时间轴；轨迹里的电话可一键拨打。
 - **到件提醒**：状态变为待取件时发本地通知（快递公司 · 取件码 · 驿站）。
@@ -54,10 +60,10 @@ Parcly 聚合拼多多、京东、淘宝 / 天猫的真实物流，把「待取�
 
 ## 给开发者
 
-本地构建（Dart `^3.6.0`、Flutter `>=3.38.0`、Android minSdk 24）：
+本地构建（Dart `^3.6.0`、Flutter `>=3.50.0`、Android minSdk 24、JDK 21）：
 
 ```bash
-git clone git@github.com:Granter-z/parcly.git
+git clone <你的仓库地址>
 cd parcly
 flutter pub get
 flutter run
@@ -69,6 +75,8 @@ flutter build apk --release --split-per-abi
 
 ---
 
-## 许可证
+## 许可证与免责声明
 
-[GNU GPL v3.0](LICENSE)
+- 本项目基于 [Granter-z/parcly](https://github.com/Granter-z/parcly) 修改，继续以 [GNU GPL v3.0](LICENSE) 协议开源。任何基于本仓库的二次修改与分发均需保留原版权声明、注明修改内容，并以 GPLv3 开源对应源代码。
+- 本项目仅供个人学习交流与管理**本人**快递包裹使用，非商业用途；所有订单、运单号、取件码及本地配置仅保存在用户设备本地，不上传任何第三方服务器，也不提供任何代理抓包或他人账号查询服务。
+- 本项目与抖音 / 字节跳动、淘宝 / 菜鸟、拼多多、京东、快递100 及任何快递承运商均无隶属、合作或官方授权关系。使用过程中请遵守各平台用户协议及相关法律法规；如任何权利方认为本仓库存在不妥，请通过 GitHub Issue 联系删除。

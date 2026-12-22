@@ -77,13 +77,32 @@ bool isDistinctTaobaoOrder(Package a, Package b) =>
     !isLegacyMaskedTaobaoId(a.id) &&
     !isLegacyMaskedTaobaoId(b.id);
 
-/// 合并后用哪个 ID：新来的是 `TB_<订单号>`，而本地是旧的 `TB_<打码运单号>` 或 `CN_<运单号>` 时换成新 ID；
-/// 其余保留本地 ID。
+/// 合并后用哪个 ID：
+/// - 新来的是 `TB_<订单号>`，而本地是旧的 `TB_<打码运单号>` 或 `CN_<运单号>` 时换成新 ID；
+/// - 新来的是 `DY_<订单号或运单号>`，而本地是 `CN_<运单号>` 或 `DY_<运单号>`（新来的是真实订单号）时换成新 ID；
+/// - 其余保留本地 ID。
 String resolveMergedPackageId(Package existing, Package incoming) {
   final inc = incoming.id;
   if (existing.id == inc) return existing.id;
-  if (!inc.startsWith('TB_') || isLegacyMaskedTaobaoId(inc)) return existing.id;
-  if (isLegacyMaskedTaobaoId(existing.id) || existing.id.startsWith('CN_')) return inc;
+  if (inc.startsWith('TB_') && !isLegacyMaskedTaobaoId(inc)) {
+    if (isLegacyMaskedTaobaoId(existing.id) || existing.id.startsWith('CN_')) {
+      return inc;
+    }
+    return existing.id;
+  }
+  if (inc.startsWith('DY_')) {
+    if (existing.id.startsWith('CN_')) return inc;
+    final existingRest = existing.id.startsWith('DY_') ? existing.id.substring(3) : '';
+    final incomingRest = inc.substring(3);
+    final existingIsDerived = existing.id.startsWith('DY_') &&
+        (existingRest.startsWith('PICKUP_') ||
+            (existing.trackingNumber.trim().isNotEmpty &&
+                existingRest.toUpperCase() == existing.trackingNumber.trim().toUpperCase()));
+    final incomingIsDerived = incomingRest.startsWith('PICKUP_') ||
+        (incoming.trackingNumber.trim().isNotEmpty &&
+            incomingRest.toUpperCase() == incoming.trackingNumber.trim().toUpperCase());
+    if (existingIsDerived && !incomingIsDerived) return inc;
+  }
   return existing.id;
 }
 

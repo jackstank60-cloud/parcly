@@ -9,7 +9,9 @@ import '../../platform/storage/platform_auth_store.dart';
 import '../constants/app_constants.dart';
 import '../theme/glass_tokens.dart';
 import '../theme/motion.dart';
+import '../providers/douyin_capture_provider.dart';
 import '../providers/platform_auth_status_provider.dart';
+import '../screens/douyin/douyin_config_sheet.dart';
 import '../screens/login/platform_login_flow.dart';
 
 /// 首页顶部的平台登录状态条（P4 / P25 / P34，见 docs/pickup_app-界面.md）。
@@ -117,6 +119,12 @@ class PlatformStatusBar extends ConsumerWidget {
                               emphasized: anyExpired,
                             ),
                           ),
+                        Expanded(
+                          child: _DouyinPlatformChip(
+                            syncing: syncing,
+                            emphasized: anyExpired,
+                          ),
+                        ),
                       ],
                     ),
                   ),
@@ -324,4 +332,96 @@ class _PlatformChip extends ConsumerWidget {
 
   static String _formatDate(DateTime d) =>
       '${d.month}月${d.day}日 ${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
+}
+
+/// 首页状态条第 4 格：抖音商城端侧采集与运单追踪入口芯片
+class _DouyinPlatformChip extends ConsumerWidget {
+  final bool syncing;
+  final bool emphasized;
+
+  const _DouyinPlatformChip({
+    required this.syncing,
+    required this.emphasized,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final captureState = ref.watch(douyinCaptureProvider);
+    final activeCount = ref.watch(activeDouyinPackageCountProvider);
+    final fontSize = emphasized ? 13.0 : 12.0;
+
+    final isActive = captureState.hasAnyActiveChannel || activeCount > 0;
+    final showSpinner = syncing && activeCount > 0;
+
+    final Widget dot;
+    if (showSpinner) {
+      dot = const SizedBox(
+        width: 10,
+        height: 10,
+        child: CircularProgressIndicator(
+          strokeWidth: 1.5,
+          color: Color(0xFF161823),
+        ),
+      );
+    } else if (isActive) {
+      dot = const Icon(
+        Icons.check_circle,
+        size: 12,
+        color: AppColors.statusPickedUp,
+      );
+    } else {
+      dot = Container(
+        width: 8,
+        height: 8,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          border: Border.all(color: AppColors.textTertiary),
+        ),
+      );
+    }
+
+    final label = isActive ? '抖音' : '抖音 导入';
+    final textColor = isActive ? AppColors.textPrimary : AppColors.textSecondary;
+
+    return Semantics(
+      button: true,
+      label: label,
+      excludeSemantics: true,
+      child: InkWell(
+        borderRadius: AppRadius.xsAll,
+        onTap: syncing
+            ? null
+            : () {
+                HapticFeedback.selectionClick();
+                DouyinConfigSheet.show(context);
+              },
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                dot,
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: fontSize,
+                      color: textColor,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

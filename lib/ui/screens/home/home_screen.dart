@@ -18,6 +18,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../providers/package_provider.dart';
+import '../../../core/models/package.dart';
 import '../../../core/engine/station_grouping.dart';
 import '../../../core/engine/platform_auth_status.dart'
     show kLoginExpiredSignals, PlatformAuthStatus;
@@ -30,8 +31,10 @@ import '../../components/glass_surface.dart';
 import '../../theme/glass_tokens.dart';
 import '../../components/platform_status_bar.dart';
 import '../../constants/app_constants.dart';
+import '../../providers/douyin_capture_provider.dart';
 import '../../providers/platform_auth_status_provider.dart';
 import '../../theme/motion.dart';
+import '../douyin/douyin_config_sheet.dart';
 import '../login/platform_login_flow.dart';
 import '../settings/settings_screen.dart';
 import '../pdd/pdd_web_screen.dart';
@@ -48,8 +51,9 @@ class HomeScreen extends ConsumerStatefulWidget {
 }
 
 class _HomeScreenState extends ConsumerState<HomeScreen>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   BackgroundSyncService? _backgroundSyncService;
+  DouyinCaptureNotifier? _douyinNotifier;
 
   /// 同步中的图标旋转。同步按钮是页面唯一的同步入口，转圈挂在这里。
   late final AnimationController _spinController;
@@ -64,6 +68,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _spinController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 900),
@@ -89,6 +94,14 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       _backgroundSyncService = BackgroundSyncService(ref);
       _backgroundSyncService!.initialize();
 
+      // 挂载抖音端侧捕获通道：消费待处理事件、绑定实时唤醒并检测剪贴板
+      final douyinNotifier = ref.read(douyinCaptureProvider.notifier);
+      _douyinNotifier = douyinNotifier;
+      douyinNotifier.attachNativeListener();
+      unawaited(douyinNotifier.refreshPermissions());
+      unawaited(douyinNotifier.drainNativeCaptures(triggerFollowupSync: true));
+      unawaited(douyinNotifier.checkClipboard());
+
       // Android 13+ 先拿到通知权限再启动保活：
       // 否则保活合并到期的失效结果时，通知会被系统静默丢弃却仍写了去重标记。
       await NotificationAdapter().ensurePermission();
@@ -100,7 +113,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      final douyinNotifier = ref.read(douyinCaptureProvider.notifier);
+      unawaited(douyinNotifier.refreshPermissions());
+      unawaited(douyinNotifier.drainNativeCaptures(triggerFollowupSync: true));
+      unawaited(douyinNotifier.checkClipboard());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _douyinNotifier?.detachNativeListener();
     _justSyncedTimer?.cancel();
     _spinController.dispose();
     _backgroundSyncService?.dispose();
@@ -268,6 +293,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                       child: PlatformStatusBar(),
                     ),
                   ),
+
+                  // 剪贴板新单号快捷导入横幅（零权限兜底）
+                  const SliverToBoxAdapter(child: _DouyinClipboardBanner()),
 
                   // 全部未绑定：横幅引导，本地包裹仍在下面
                   if (allUnbound)
@@ -671,15 +699,30 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
               style: text.bodyMedium,
             ),
             const SizedBox(height: AppSpacing.xl),
-            FilledButton.tonalIcon(
-              onPressed: isSyncing
-                  ? null
-                  : () async {
-                      HapticFeedback.lightImpact();
-                      await _runSync();
-                    },
-              icon: const Icon(Icons.sync_rounded, size: 16),
-              label: const Text('一键同步'),
+            Wrap(
+              spacing: AppSpacing.sm,
+              runSpacing: AppSpacing.xs,
+              alignment: WrapAlignment.center,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: isSyncing
+                      ? null
+                      : () async {
+                          HapticFeedback.lightImpact();
+                          await _runSync();
+                        },
+                  icon: const Icon(Icons.sync_rounded, size: 16),
+                  label: const Text('一键同步'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () {
+                    HapticFeedback.lightImpact();
+                    DouyinConfigSheet.show(context);
+                  },
+                  icon: const Icon(Icons.music_note_rounded, size: 16),
+                  label: const Text('导入抖音包裹'),
+                ),
+              ],
             ),
           ],
         ),
@@ -772,7 +815,124 @@ class _BindBanner extends ConsumerWidget {
                     ),
                     child: Text('绑定${p.shortName}'),
                   ),
+                FilledButton.tonal(
+                  style: FilledButton.styleFrom(
+                    foregroundColor: const Color(0xFF161823),
+                    minimumSize: const Size(0, 44),
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                  ),
+                  onPressed: () => DouyinConfigSheet.show(context),
+                  child: const Text('导入抖音'),
+                ),
               ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 剪贴板检测到新快递单号时展示的轻量确认横幅
+class _DouyinClipboardBanner extends ConsumerWidget {
+  const _DouyinClipboardBanner();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final candidate = ref.watch(
+      douyinCaptureProvider.select((s) => s.clipboardCandidate),
+    );
+    if (candidate == null) return const SizedBox.shrink();
+
+    final tn = candidate.trackingNumber;
+    final maskedTn = tn.length > 8
+        ? '${tn.substring(0, 4)}****${tn.substring(tn.length - 4)}'
+        : tn;
+    final carrierName = candidate.courier.shortName;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        AppSpacing.xl,
+        0,
+        AppSpacing.xl,
+        AppSpacing.sm,
+      ),
+      child: LightGlassSurface(
+        padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+        borderRadius: GlassTokens.radiusContentAll,
+        borderColor: const Color(0xFF161823).withValues(alpha: 0.2),
+        child: Row(
+          children: [
+            Container(
+              width: 32,
+              height: 32,
+              decoration: BoxDecoration(
+                color: const Color(0xFF161823),
+                borderRadius: AppRadius.xsAll,
+              ),
+              child: const Icon(
+                Icons.music_note_rounded,
+                color: Colors.white,
+                size: 16,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '剪贴板发现新快递单号',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  Text(
+                    '$carrierName · $maskedTn',
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: AppColors.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            TextButton(
+              onPressed: () {
+                ref
+                    .read(douyinCaptureProvider.notifier)
+                    .dismissClipboardCandidate();
+              },
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: const Size(0, 36),
+              ),
+              child: const Text('忽略', style: TextStyle(fontSize: 12)),
+            ),
+            FilledButton(
+              onPressed: () async {
+                HapticFeedback.lightImpact();
+                final pkg = await ref
+                    .read(douyinCaptureProvider.notifier)
+                    .acceptClipboardCandidate();
+                if (pkg != null && context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('已加入抖音包裹列表，正在同步物流'),
+                      behavior: SnackBarBehavior.floating,
+                    ),
+                  );
+                }
+              },
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF161823),
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                minimumSize: const Size(0, 36),
+              ),
+              child: const Text('加入追踪', style: TextStyle(fontSize: 12)),
             ),
           ],
         ),

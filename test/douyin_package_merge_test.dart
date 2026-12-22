@@ -1,0 +1,173 @@
+// 抖音包裹合并、菜鸟货架码升级、原生队列排空与 DouyinConnector 流式更新单测
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:hive/hive.dart';
+import 'package:pickup_app/core/engine/package_identity.dart';
+import 'package:pickup_app/core/parser/kuaidi_trace_parser.dart';
+import 'package:pickup_app/platform/connectors/douyin_connector.dart';
+import 'package:pickup_app/platform/douyin/douyin_capture_bridge.dart';
+import 'package:pickup_app/platform/storage/douyin_capture_store.dart';
+import 'package:pickup_app/platform/storage/hive_adapters.dart';
+import 'package:pickup_app/platform/storage/hive_package.dart';
+import 'package:pickup_app/platform/storage/platform_auth_store.dart';
+import 'package:pickup_app/ui/providers/package_provider.dart';
+
+void main() {
+  late Directory tempDir;
+
+  setUp(() async {
+    tempDir = Directory.systemTemp.createTempSync('douyin_merge_test');
+    Hive.init(tempDir.path);
+    if (!Hive.isAdapterRegistered(0)) Hive.registerAdapter(PackageStatusAdapter());
+    if (!Hive.isAdapterRegistered(1)) Hive.registerAdapter(UrgencyLevelAdapter());
+    if (!Hive.isAdapterRegistered(2)) Hive.registerAdapter(CourierTypeAdapter());
+    if (!Hive.isAdapterRegistered(3)) Hive.registerAdapter(HivePackageAdapter());
+    await Hive.openBox<HivePackage>(kPackagesBox);
+    await Hive.openBox(kPlatformAuthBox);
+    await DouyinCaptureStore.initialize();
+    DouyinCaptureStore.resetMemoryFallback();
+  });
+
+  tearDown(() async {
+    await Hive.close();
+    if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+  });
+
+  test('CN_<运单号> 与 DY_<订单号> 合并：主键升级为 DY_、保留抖音平台与货架取件码', () {
+    final cn = Package(
+      id: 'CN_JT0000000000001',
+      trackingNumber: 'JT0000000000001',
+      courier: CourierType.jt,
+      pickupCode: '9-9-9999',
+      stationName: '青柠花园北门店菜鸟驿站',
+      goodsName: '快递包裹',
+      platform: 'cainiao',
+      urgency: UrgencyLevel.urgent,
+      status: PackageStatus.arrived,
+      addedAt: DateTime(2026, 12, 22, 10),
+    );
+    final dy = Package(
+      id: 'DY_6900000000000000001',
+      trackingNumber: 'JT0000000000001',
+      courier: CourierType.jt,
+      goodsName: '示例品牌保温杯',
+      platform: 'douyin',
+      urgency: UrgencyLevel.normal,
+      status: PackageStatus.transit,
+      addedAt: DateTime(2026, 12, 22, 11),
+    );
+
+    expect(resolveMergedPackageId(cn, dy), 'DY_6900000000000000001');
+
+    final notifier = PackageListNotifier();
+    notifier.addPackage(cn);
+    notifier.addPackage(dy);
+
+    expect(notifier.state.length, 1);
+    final merged = notifier.state.single;
+    expect(merged.id, 'DY_6900000000000000001');
+    expect(merged.platform, 'douyin');
+    expect(merged.goodsName, '示例品牌保温杯');
+    expect(merged.pickupCode, '9-9-9999');
+    expect(merged.status, PackageStatus.arrived);
+  });
+
+  test('通用短信取件通知仅补全已有在途抖音包裹，不凭空伪造抖音新卡', () async {
+    final bridge = DouyinCaptureBridge();
+    final existingDouyin = Package(
+      id: 'DY_JT0000000000001',
+      trackingNumber: 'JT0000000000001',
+      courier: CourierType.jt,
+      goodsName: '示例手冲壶',
+      platform: 'douyin',
+      urgency: UrgencyLevel.normal,
+      status: PackageStatus.transit,
+      addedAt: DateTime(2026, 12, 22, 9),
+    );
+
+    // 1. 命中已有抖音包裹运单号 → 补全取件码并升级为 arrived
+    final matchedJson = jsonEncode([
+      {
+        'source': 'pickup_notification',
+        'packageName': 'com.android.mms',
+        'text': '【青柠小区丰巢智能柜】运单号JT0000000000001已到柜，取件码12-3-4567',
+      },
+    ]);
+    final matched = await bridge.parseNativeQueueJson(
+      matchedJson,
+      localPackages: [existingDouyin],
+    );
+    expect(matched.length, 1);
+    expect(matched.single.id, 'DY_JT0000000000001');
+    expect(matched.single.pickupCode, '12-3-4567');
+    expect(matched.single.status, PackageStatus.arrived);
+
+    // 2. 未命中的陌生单号短信 → 忽略，不伪造抖音卡片
+    final unrelatedJson = jsonEncode([
+      {
+        'source': 'pickup_notification',
+        'packageName': 'com.android.mms',
+        'text': '【青柠小区丰巢智能柜】运单号YT0000000000001已到柜，取件码9-9-9999',
+      },
+    ]);
+    final ignored = await bridge.parseNativeQueueJson(
+      unrelatedJson,
+      localPackages: [existingDouyin],
+    );
+    expect(ignored, isEmpty);
+  });
+
+  test('DouyinConnector 使用单号追轨迹并保留商品名与用户已取态', () async {
+    final store = DouyinCaptureStore();
+    await store.setPhoneLast4('SF0000000000001', '8888');
+    String? receivedPhoneTail;
+
+    final localPkg = Package(
+      id: 'DY_SF0000000000001',
+      trackingNumber: 'SF0000000000001',
+      courier: CourierType.sf,
+      goodsName: '示例降噪耳机',
+      platform: 'douyin',
+      urgency: UrgencyLevel.normal,
+      status: PackageStatus.transit,
+      addedAt: DateTime(2026, 12, 20, 10),
+      lastFetchedAt: DateTime(2026, 12, 20, 10),
+    );
+
+    final connector = DouyinConnector(
+      captureStore: store,
+      getLocalPackages: () => [localPkg],
+      shouldForceRefetch: () => true,
+      traceFetcherOverride: (tn, {String? phoneLast4}) async {
+        receivedPhoneTail = phoneLast4;
+        return const KuaidiTraceResult(
+          trackingNumber: 'SF0000000000001',
+          courier: CourierType.sf,
+          pickupCode: '9-9-9999',
+          stationName: '青柠花园北门店菜鸟驿站',
+          location: '青柠花园北门店菜鸟驿站',
+          timelineNodes: [
+            {
+              'time': '2026-12-22 15:00:00',
+              'text': '快件已暂存至青柠花园北门店菜鸟驿站，取件码9-9-9999',
+            },
+          ],
+          derivedStatus: PackageStatus.arrived,
+          latestDescription: '快件已暂存至青柠花园北门店菜鸟驿站，取件码9-9-9999',
+        );
+      },
+    );
+
+    final emitted = await connector.streamSync().toList();
+    expect(receivedPhoneTail, '8888');
+    expect(emitted.length, 1);
+    expect(emitted.single.id, 'DY_SF0000000000001');
+    expect(emitted.single.platform, 'douyin');
+    expect(emitted.single.goodsName, '示例降噪耳机');
+    expect(emitted.single.pickupCode, '9-9-9999');
+    expect(emitted.single.status, PackageStatus.arrived);
+    expect(connector.lastSyncSucceeded, isTrue);
+  });
+}

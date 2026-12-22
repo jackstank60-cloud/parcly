@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
+    <!-- 抖音商城可选手动悬浮采集球「抓」权限（默认关闭，用户主动开启时才申请） -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
     <application
         android:label="Parcly"
         android:name="${applicationName}"
@@ -53,6 +55,29 @@
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON"/>
             </intent-filter>
         </receiver>
+        <!-- 抖音 / 抖音商城订单与物流页无障碍采集服务（可选开启） -->
+        <service
+            android:name=".DouyinAccessibilityService"
+            android:label="@string/douyin_accessibility_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/douyin_accessibility_service" />
+        </service>
+        <!-- 抖音发货/到件通知与末端取件码通知监听服务（可选开启） -->
+        <service
+            android:name=".DouyinNotificationListenerService"
+            android:label="@string/douyin_notification_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and
@@ -113,6 +138,14 @@
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="jd" />
+        </intent>
+        <!-- 抖音 / 抖音商城客户端查询与一键唤起 -->
+        <package android:name="com.ss.android.ugc.aweme" />
+        <package android:name="com.ss.android.ugc.livelite" />
+        <package android:name="com.ss.android.ugc.aweme.lite" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="snssdk1128" />
         </intent>
     </queries>
 </manifest>

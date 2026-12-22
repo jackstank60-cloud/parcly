@@ -652,7 +652,7 @@ class PackageListNotifier extends StateNotifier<List<Package>> {
     // 这样它在合并时会被真实商品名或中性占位名替换掉
     if (_looksLikeLogisticsText(name)) return false;
     const placeholders = {
-      '快件包裹', '快递包裹', '拼多多包裹', 'OCR',
+      '快件包裹', '快递包裹', '拼多多包裹', '抖音包裹', '抖音商城包裹', 'OCR',
       // 京东兜底的通用占位名，占位卡之间不能当同名商品合并
       '京东在途商品', '京东商品快件',
     };

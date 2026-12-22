@@ -13,8 +13,10 @@ import '../../../platform/storage/platform_auth_store.dart';
 import '../../../platform/connectors/connector_manager.dart';
 import '../../components/platform_meta.dart';
 import '../../constants/app_constants.dart';
+import '../../providers/douyin_capture_provider.dart';
 import '../../providers/package_provider.dart';
 import '../../providers/platform_auth_status_provider.dart';
+import '../douyin/douyin_config_sheet.dart';
 import '../login/platform_login_flow.dart';
 import 'background_sync_test_screen.dart';
 import 'keep_alive_status_screen.dart';
@@ -57,6 +59,8 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
             if (platform != kPlatformIds.first) const SizedBox(height: 12),
             _buildPlatformCard(platform),
           ],
+          const SizedBox(height: 12),
+          _buildDouyinCard(),
 
           const SizedBox(height: 28),
 
@@ -500,6 +504,94 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
     }
   }
 
+
+  /// 抖音商城专属配置卡片（几何样式与三平台卡片对齐）
+  Widget _buildDouyinCard() {
+    final captureState = ref.watch(douyinCaptureProvider);
+    final activeCount = ref.watch(activeDouyinPackageCountProvider);
+    final brandColor = platformBrandColor(kDouyinPlatformId);
+    final icon = platformIcon(kDouyinPlatformId);
+    final displayName = platformDisplayName(kDouyinPlatformId);
+    final isActive = captureState.hasAnyActiveChannel || activeCount > 0;
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.03),
+            blurRadius: 10,
+            offset: const Offset(0, 3),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 44,
+            height: 44,
+            decoration: BoxDecoration(
+              color: brandColor.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(icon, color: brandColor, size: 24),
+          ),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      displayName,
+                      style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: isActive
+                            ? const Color(0xFF34C759).withValues(alpha: 0.12)
+                            : Colors.grey.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        captureState.statusBadgeText,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.bold,
+                          color: isActive
+                              ? const Color(0xFF34C759)
+                              : Colors.grey.shade600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  captureState.statusSummary,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: Colors.grey.shade600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          _buildActionButton(
+            label: '配置',
+            color: brandColor,
+            onTap: () => DouyinConfigSheet.show(context),
+          ),
+        ],
+      ),
+    );
+  }
 
   /// 平台登录入口：走共用 openPlatformLogin（成功后清 issue + 只同步该平台，并统一提示）。
   Future<void> _openLogin({

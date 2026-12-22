@@ -9,6 +9,7 @@ import 'platform/storage/hive_package.dart';
 import 'platform/storage/platform_auth_store.dart';
 import 'platform/storage/keep_alive_store.dart';
 import 'platform/storage/pickup_point_alias_store.dart';
+import 'platform/storage/douyin_capture_store.dart';
 import 'platform/sync/sync_history_manager.dart';
 import 'platform/notification/notification_adapter.dart';
 import 'platform/keep_alive/keep_alive_worker.dart';
@@ -77,6 +78,12 @@ Future<void> main() async {
     await PickupPointAliasStore.initialize();
     await PickupPointAliasStore().ensureSchemaVersion();
     debugPrint('PickupPointAliasStore initialized');
+  });
+
+  // 抖音端侧采集配置与顺丰尾号缓存
+  await _guard('DouyinCaptureStore', () async {
+    await DouyinCaptureStore.initialize();
+    debugPrint('DouyinCaptureStore initialized');
   });
 
   await _guard('NotificationAdapter', () async {

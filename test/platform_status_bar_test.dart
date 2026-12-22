@@ -38,6 +38,7 @@ void main() {
     expect(find.text('拼多多'), findsOneWidget);
     expect(find.text('京东'), findsOneWidget);
     expect(find.text('淘宝'), findsOneWidget);
+    expect(find.text('抖音'), findsOneWidget);
     expect(find.textContaining('需重登'), findsNothing);
     expect(barColor(tester), GlassTokens.fillSoft);
   });
