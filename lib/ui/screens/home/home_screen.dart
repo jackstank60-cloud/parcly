@@ -720,7 +720,7 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                     DouyinConfigSheet.show(context);
                   },
                   icon: const Icon(Icons.music_note_rounded, size: 16),
-                  label: const Text('导入抖音包裹'),
+                  label: const Text('同步抖音包裹'),
                 ),
               ],
             ),
@@ -822,7 +822,7 @@ class _BindBanner extends ConsumerWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 14),
                   ),
                   onPressed: () => DouyinConfigSheet.show(context),
-                  child: const Text('导入抖音'),
+                  child: const Text('同步抖音'),
                 ),
               ],
             ),

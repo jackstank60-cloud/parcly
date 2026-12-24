@@ -508,87 +508,103 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
   /// 抖音商城专属配置卡片（几何样式与三平台卡片对齐）
   Widget _buildDouyinCard() {
     final captureState = ref.watch(douyinCaptureProvider);
-    final activeCount = ref.watch(activeDouyinPackageCountProvider);
     final brandColor = platformBrandColor(kDouyinPlatformId);
     final icon = platformIcon(kDouyinPlatformId);
     final displayName = platformDisplayName(kDouyinPlatformId);
-    final isActive = captureState.hasAnyActiveChannel || activeCount > 0;
+    final isReady = captureState.autoSyncReady;
+    final isRunning = captureState.autoSyncRunning;
 
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(16),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.03),
-            blurRadius: 10,
-            offset: const Offset(0, 3),
-          ),
-        ],
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: BoxDecoration(
-              color: brandColor.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(12),
+    return InkWell(
+      borderRadius: BorderRadius.circular(16),
+      onTap: () => DouyinConfigSheet.show(context),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(16),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.03),
+              blurRadius: 10,
+              offset: const Offset(0, 3),
             ),
-            child: Icon(icon, color: brandColor, size: 24),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Text(
-                      displayName,
-                      style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: isActive
-                            ? const Color(0xFF34C759).withValues(alpha: 0.12)
-                            : Colors.grey.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(4),
+          ],
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: brandColor.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(icon, color: brandColor, size: 24),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        displayName,
+                        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
                       ),
-                      child: Text(
-                        captureState.statusBadgeText,
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.bold,
-                          color: isActive
-                              ? const Color(0xFF34C759)
-                              : Colors.grey.shade600,
+                      const SizedBox(width: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: isReady
+                              ? const Color(0xFF34C759).withValues(alpha: 0.12)
+                              : Colors.grey.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          captureState.statusBadgeText,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.bold,
+                            color: isReady
+                                ? const Color(0xFF34C759)
+                                : Colors.grey.shade600,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  captureState.statusSummary,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: Colors.grey.shade600,
+                    ],
                   ),
-                ),
-              ],
+                  const SizedBox(height: 3),
+                  Text(
+                    captureState.statusSummary,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: Colors.grey.shade600,
+                    ),
+                  ),
+                ],
+              ),
             ),
-          ),
-          const SizedBox(width: 10),
-          _buildActionButton(
-            label: '配置',
-            color: brandColor,
-            onTap: () => DouyinConfigSheet.show(context),
-          ),
-        ],
+            const SizedBox(width: 10),
+            _buildActionButton(
+              label: isRunning ? '停止' : (isReady ? '同步' : '去开启'),
+              color: isRunning ? AppColors.statusRejected : brandColor,
+              onTap: () async {
+                final notifier = ref.read(douyinCaptureProvider.notifier);
+                if (isRunning) {
+                  await notifier.stopAutoSync();
+                } else if (isReady) {
+                  final res = await notifier.startAutoSync();
+                  if (!res.started && mounted) {
+                    DouyinConfigSheet.show(context);
+                  }
+                } else {
+                  DouyinConfigSheet.show(context);
+                }
+              },
+            ),
+          ],
+        ),
       ),
     );
   }

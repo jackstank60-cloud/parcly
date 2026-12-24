@@ -119,6 +119,36 @@ void main() {
     expect(ignored, isEmpty);
   });
 
+  test('一键自动同步（accessibility_auto_sync）带卡片商品标题提示与物流页文本正确入库', () async {
+    final bridge = DouyinCaptureBridge();
+    final autoSyncJson = jsonEncode([
+      {
+        'source': 'accessibility_auto_sync',
+        'packageName': 'com.ss.android.ugc.livelite',
+        'lines': [
+          '示例双层真空保温杯 500ml',
+          '物流详情',
+          '圆通速递 YT0000000000001',
+          '复制',
+          '2026-12-24 14:20:00 快件已到达青柠花园北门店菜鸟驿站，取件码3-2-1002',
+        ],
+      },
+    ]);
+
+    final parsed = await bridge.parseNativeQueueJson(
+      autoSyncJson,
+      localPackages: const [],
+    );
+    expect(parsed.length, 1);
+    final pkg = parsed.single;
+    expect(pkg.platform, 'douyin');
+    expect(pkg.trackingNumber, 'YT0000000000001');
+    expect(pkg.courier, CourierType.yt);
+    expect(pkg.goodsName, contains('示例双层真空保温杯'));
+    expect(pkg.pickupCode, '3-2-1002');
+    expect(pkg.status, PackageStatus.arrived);
+  });
+
   test('DouyinConnector 使用单号追轨迹并保留商品名与用户已取态', () async {
     final store = DouyinCaptureStore();
     await store.setPhoneLast4('SF0000000000001', '8888');

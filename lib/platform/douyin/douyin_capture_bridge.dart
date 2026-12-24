@@ -52,6 +52,46 @@ class DouyinClipboardCandidate {
   CourierType get courier => parsed.courier;
 }
 
+/// 发起「一键自动同步抖音订单」的启动结果
+class DouyinAutoSyncStartResult {
+  final bool started;
+  final String reason;
+  final String targetPackage;
+
+  const DouyinAutoSyncStartResult({
+    required this.started,
+    this.reason = '',
+    this.targetPackage = '',
+  });
+}
+
+/// 原生无障碍自动巡检的实时状态与结束回执
+class DouyinAutoSyncProgress {
+  final bool running;
+  final bool finished;
+  final String reason;
+  final int capturedCount;
+  final String stageText;
+
+  const DouyinAutoSyncProgress({
+    this.running = false,
+    this.finished = false,
+    this.reason = '',
+    this.capturedCount = 0,
+    this.stageText = '',
+  });
+
+  factory DouyinAutoSyncProgress.fromMap(Map<Object?, Object?> raw) {
+    return DouyinAutoSyncProgress(
+      running: raw['running'] == true,
+      finished: raw['finished'] == true,
+      reason: (raw['reason'] ?? '').toString(),
+      capturedCount: (raw['capturedCount'] as num?)?.toInt() ?? 0,
+      stageText: (raw['stageText'] ?? '').toString(),
+    );
+  }
+}
+
 class DouyinCaptureBridge {
   final MethodChannel _channel;
   final DouyinCaptureStore _store;
@@ -65,17 +105,30 @@ class DouyinCaptureBridge {
         _store = store ?? DouyinCaptureStore(),
         _authStore = authStore ?? PlatformAuthStore();
 
-  /// 注册原生实时唤醒回调（当抖音页在后台/分屏触发采集时立即排空队列）
-  void setPendingAvailableHandler(VoidCallback? onAvailable) {
-    if (onAvailable == null) {
+  /// 注册原生实时唤醒与自动巡检进度回调
+  void setNativeEventHandlers({
+    VoidCallback? onPendingAvailable,
+    void Function(DouyinAutoSyncProgress progress)? onAutoSyncStateChanged,
+  }) {
+    if (onPendingAvailable == null && onAutoSyncStateChanged == null) {
       _channel.setMethodCallHandler(null);
       return;
     }
     _channel.setMethodCallHandler((call) async {
       if (call.method == 'onPendingCapturesAvailable') {
-        onAvailable();
+        onPendingAvailable?.call();
+      } else if (call.method == 'onAutoSyncStateChanged') {
+        final args = call.arguments;
+        if (args is Map) {
+          onAutoSyncStateChanged?.call(DouyinAutoSyncProgress.fromMap(args));
+        }
       }
     });
+  }
+
+  /// 兼容旧调用入口：仅注册队列唤醒回调
+  void setPendingAvailableHandler(VoidCallback? onAvailable) {
+    setNativeEventHandlers(onPendingAvailable: onAvailable);
   }
 
   /// 查询 Android 无障碍、通知监听与悬浮窗授权状态
@@ -137,6 +190,52 @@ class DouyinCaptureBridge {
       return await _channel.invokeMethod<bool>('openDouyinApp') == true;
     } catch (_) {
       return false;
+    }
+  }
+
+  /// 启动原生无障碍「一键自动同步抖音订单」
+  Future<DouyinAutoSyncStartResult> startAutoSync() async {
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      return const DouyinAutoSyncStartResult(
+        started: false,
+        reason: 'unsupported_platform',
+      );
+    }
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('startAutoSync');
+      if (raw == null) {
+        return const DouyinAutoSyncStartResult(started: false, reason: 'unavailable');
+      }
+      return DouyinAutoSyncStartResult(
+        started: raw['started'] == true,
+        reason: (raw['reason'] ?? '').toString(),
+        targetPackage: (raw['targetPackage'] ?? '').toString(),
+      );
+    } catch (e) {
+      debugPrint('[DouyinBridge] startAutoSync failed: ${e.runtimeType}');
+      return const DouyinAutoSyncStartResult(started: false, reason: 'error');
+    }
+  }
+
+  Future<bool> stopAutoSync() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return false;
+    try {
+      return await _channel.invokeMethod<bool>('stopAutoSync') == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<DouyinAutoSyncProgress> getAutoSyncState() async {
+    if (defaultTargetPlatform != TargetPlatform.android) {
+      return const DouyinAutoSyncProgress();
+    }
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>('getAutoSyncState');
+      if (raw == null) return const DouyinAutoSyncProgress();
+      return DouyinAutoSyncProgress.fromMap(raw);
+    } catch (_) {
+      return const DouyinAutoSyncProgress();
     }
   }
 
@@ -223,7 +322,7 @@ class DouyinCaptureBridge {
       return parsed.toPackage(now: now);
     }
 
-    if (source == 'accessibility_manual') {
+    if (source == 'accessibility_manual' || source == 'accessibility_auto_sync') {
       final parsed = DouyinScreenParser.parseScreenLines(lines, now: now);
       if (!parsed.hasUsefulData) return null;
       await _rememberPhoneTail(parsed);

@@ -109,11 +109,14 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // 抖音商城端侧采集通道：权限状态、系统设置跳转、开关配置与事件排空
+        // 抖音商城端侧采集通道：权限状态、一键自动同步、系统设置跳转、开关配置与事件排空
         val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DOUYIN_CAPTURE_CHANNEL)
         douyinChannel = channel
         DouyinCaptureQueue.onPendingAvailable = {
             runCatching { channel.invokeMethod("onPendingCapturesAvailable", null) }
+        }
+        DouyinCaptureQueue.onAutoSyncStateChanged = { payload ->
+            runCatching { channel.invokeMethod("onAutoSyncStateChanged", payload) }
         }
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -124,6 +127,31 @@ class MainActivity : FlutterActivity() {
                             "notificationListenerEnabled" to isNotificationListenerEnabled(),
                             "overlayEnabled" to Settings.canDrawOverlays(this),
                             "pendingCount" to DouyinCaptureQueue.pendingCount(this)
+                        )
+                    )
+                }
+                "startAutoSync" -> {
+                    val svc = DouyinAccessibilityService.instance
+                    if (svc == null) {
+                        result.success(
+                            mapOf(
+                                "started" to false,
+                                "reason" to if (isDouyinAccessibilityEnabled()) "service_starting" else "accessibility_disabled"
+                            )
+                        )
+                    } else {
+                        result.success(svc.startAutoSync())
+                    }
+                }
+                "stopAutoSync" -> {
+                    result.success(DouyinAccessibilityService.instance?.stopAutoSync() == true)
+                }
+                "getAutoSyncState" -> {
+                    result.success(
+                        DouyinAccessibilityService.instance?.getAutoSyncState() ?: mapOf(
+                            "running" to false,
+                            "capturedCount" to 0,
+                            "stageText" to ""
                         )
                     )
                 }
@@ -169,6 +197,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         DouyinCaptureQueue.onPendingAvailable = null
+        DouyinCaptureQueue.onAutoSyncStateChanged = null
         douyinChannel = null
         super.onDestroy()
     }

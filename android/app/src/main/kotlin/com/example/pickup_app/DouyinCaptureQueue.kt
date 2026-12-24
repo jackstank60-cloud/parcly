@@ -40,6 +40,14 @@ object DouyinCaptureQueue {
     @Volatile
     var onPendingAvailable: (() -> Unit)? = null
 
+    @Volatile
+    var onAutoSyncStateChanged: ((Map<String, Any?>) -> Unit)? = null
+
+    fun notifyAutoSyncState(payload: Map<String, Any?>) {
+        val listener = onAutoSyncStateChanged ?: return
+        mainHandler.post { runCatching { listener.invoke(payload) } }
+    }
+
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 

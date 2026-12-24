@@ -20,6 +20,10 @@ class DouyinCaptureState {
   final bool notificationCaptureEnabled;
   final DouyinNativePermissions permissions;
   final DouyinClipboardCandidate? clipboardCandidate;
+  final bool autoSyncRunning;
+  final String autoSyncStageText;
+  final String lastAutoSyncSummary;
+  final DateTime? lastAutoSyncAt;
 
   const DouyinCaptureState({
     this.clipboardAutoDetect = true,
@@ -28,7 +32,14 @@ class DouyinCaptureState {
     this.notificationCaptureEnabled = true,
     this.permissions = const DouyinNativePermissions(),
     this.clipboardCandidate,
+    this.autoSyncRunning = false,
+    this.autoSyncStageText = '',
+    this.lastAutoSyncSummary = '',
+    this.lastAutoSyncAt,
   });
+
+  /// 无障碍是否已授权（可用于一键自动同步抖音待收货订单）
+  bool get autoSyncReady => permissions.accessibilityEnabled;
 
   /// 无障碍静默抓单是否处于实际生效状态（权限已授且开关开启）
   bool get accessibilityActive =>
@@ -43,35 +54,29 @@ class DouyinCaptureState {
   bool get hasAnyActiveChannel =>
       accessibilityActive || notificationActive || clipboardAutoDetect;
 
-  /// 设置页卡片副标题：直观展示当前生效的采集渠道
+  /// 设置页卡片副标题：直观展示当前一键同步就绪状态
   String get statusSummary {
-    final active = <String>[];
-    if (permissions.accessibilityEnabled && silentAccessibilityCapture) {
-      active.add('订单页静默抓单');
+    if (autoSyncRunning && autoSyncStageText.isNotEmpty) {
+      return autoSyncStageText;
     }
-    if (permissions.accessibilityEnabled &&
-        floatingBallEnabled &&
-        permissions.overlayEnabled) {
-      active.add('悬浮球抓单');
+    if (permissions.accessibilityEnabled) {
+      if (lastAutoSyncSummary.isNotEmpty) {
+        return lastAutoSyncSummary;
+      }
+      return '已授权无障碍 · 点「一键同步」自动进入抖音抓待收货包裹';
     }
     if (notificationActive) {
-      active.add('通知栏监听');
+      return '已开启通知监听 · 开启无障碍可一键自动抓取全部待收货订单';
     }
-    if (clipboardAutoDetect) {
-      active.add('剪贴板识别');
-    }
-    if (active.isEmpty) {
-      return '未开启自动采集，可点击手动导入单号或开启静默抓单';
-    }
-    return '已开启：${active.join(' · ')}';
+    return '开启一次无障碍授权，点一下自动抓取抖音待收货包裹';
   }
 
   /// 设置页右侧短状态标签
   String get statusBadgeText {
-    if (accessibilityActive) return '静默抓单中';
+    if (autoSyncRunning) return '同步中';
+    if (permissions.accessibilityEnabled) return '可一键同步';
     if (notificationActive) return '通知监听中';
-    if (clipboardAutoDetect) return '剪贴板可用';
-    return '未开启';
+    return '未开启自动抓';
   }
 
   DouyinCaptureState copyWith({
@@ -82,6 +87,10 @@ class DouyinCaptureState {
     DouyinNativePermissions? permissions,
     DouyinClipboardCandidate? clipboardCandidate,
     bool clearClipboardCandidate = false,
+    bool? autoSyncRunning,
+    String? autoSyncStageText,
+    String? lastAutoSyncSummary,
+    DateTime? lastAutoSyncAt,
   }) {
     return DouyinCaptureState(
       clipboardAutoDetect: clipboardAutoDetect ?? this.clipboardAutoDetect,
@@ -94,6 +103,10 @@ class DouyinCaptureState {
       clipboardCandidate: clearClipboardCandidate
           ? null
           : (clipboardCandidate ?? this.clipboardCandidate),
+      autoSyncRunning: autoSyncRunning ?? this.autoSyncRunning,
+      autoSyncStageText: autoSyncStageText ?? this.autoSyncStageText,
+      lastAutoSyncSummary: lastAutoSyncSummary ?? this.lastAutoSyncSummary,
+      lastAutoSyncAt: lastAutoSyncAt ?? this.lastAutoSyncAt,
     );
   }
 }
@@ -120,22 +133,68 @@ class DouyinCaptureNotifier extends StateNotifier<DouyinCaptureState> {
           ),
         );
 
-  /// 绑定原生实时唤醒：在分屏/后台收到抖音无障碍或通知采集时立即消费入库
+  /// 绑定原生实时唤醒与一键自动同步进度回执
   void attachNativeListener() {
-    _bridge.setPendingAvailableHandler(() {
-      unawaited(drainNativeCaptures(triggerFollowupSync: true));
-    });
+    _bridge.setNativeEventHandlers(
+      onPendingAvailable: () {
+        unawaited(drainNativeCaptures(triggerFollowupSync: true));
+      },
+      onAutoSyncStateChanged: (progress) {
+        if (!mounted) return;
+        state = state.copyWith(
+          autoSyncRunning: progress.running,
+          autoSyncStageText: progress.stageText,
+          lastAutoSyncSummary:
+              progress.finished ? progress.stageText : state.lastAutoSyncSummary,
+          lastAutoSyncAt:
+              progress.finished ? DateTime.now() : state.lastAutoSyncAt,
+        );
+        if (progress.finished) {
+          unawaited(drainNativeCaptures(triggerFollowupSync: true));
+        }
+      },
+    );
   }
 
   void detachNativeListener() {
-    _bridge.setPendingAvailableHandler(null);
+    _bridge.setNativeEventHandlers();
   }
 
   Future<void> refreshPermissions() async {
     final perms = await _bridge.getPermissionsStatus();
+    final syncState = await _bridge.getAutoSyncState();
     if (!mounted) return;
-    state = state.copyWith(permissions: perms);
+    state = state.copyWith(
+      permissions: perms,
+      autoSyncRunning: syncState.running,
+      autoSyncStageText:
+          syncState.stageText.isNotEmpty ? syncState.stageText : state.autoSyncStageText,
+    );
     await _bridge.syncConfigToNative();
+  }
+
+  /// 启动「一键自动同步抖音订单」
+  Future<DouyinAutoSyncStartResult> startAutoSync() async {
+    final result = await _bridge.startAutoSync();
+    if (!mounted) return result;
+    if (result.started) {
+      state = state.copyWith(
+        autoSyncRunning: true,
+        autoSyncStageText: '正在打开抖音商城…',
+      );
+    } else {
+      state = state.copyWith(autoSyncRunning: false);
+    }
+    return result;
+  }
+
+  Future<void> stopAutoSync() async {
+    await _bridge.stopAutoSync();
+    if (!mounted) return;
+    state = state.copyWith(
+      autoSyncRunning: false,
+      autoSyncStageText: '',
+    );
   }
 
   /// 排空原生持久化队列并写入 [packageListProvider]

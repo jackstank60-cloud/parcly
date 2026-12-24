@@ -20,6 +20,7 @@ class DouyinAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var floatingBall: DouyinFloatingBall? = null
+    private var autoSyncEngine: DouyinAutoSyncEngine? = null
     private var currentPackageName: String = ""
     private var lastSilentScreenHash: Int = 0
     private var lastSilentCaptureAtMs: Long = 0L
@@ -32,12 +33,41 @@ class DouyinAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         floatingBall = DouyinFloatingBall(this) { performCapture(manual = true) }
+        autoSyncEngine = DouyinAutoSyncEngine(this)
+    }
+
+    fun startAutoSync(): Map<String, Any?> {
+        val engine = autoSyncEngine ?: DouyinAutoSyncEngine(this).also { autoSyncEngine = it }
+        mainHandler.removeCallbacks(silentScanRunnable)
+        floatingBall?.hide()
+        return engine.start()
+    }
+
+    fun stopAutoSync(): Boolean {
+        val engine = autoSyncEngine ?: return false
+        if (!engine.isRunning) return false
+        engine.stop(reason = "cancelled", returnToParcly = false)
+        return true
+    }
+
+    fun getAutoSyncState(): Map<String, Any?> {
+        return autoSyncEngine?.currentStateMap() ?: mapOf(
+            "running" to false,
+            "capturedCount" to 0,
+            "stageText" to ""
+        )
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString().orEmpty()
         if (pkg.isBlank() || pkg == "com.android.systemui" || pkg == "android") return
+
+        if (autoSyncEngine?.isRunning == true) {
+            currentPackageName = pkg
+            autoSyncEngine?.onWindowEvent(pkg)
+            return
+        }
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
@@ -60,11 +90,14 @@ class DouyinAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         mainHandler.removeCallbacks(silentScanRunnable)
+        autoSyncEngine?.stop(reason = "interrupted", returnToParcly = false)
         floatingBall?.hide()
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(silentScanRunnable)
+        autoSyncEngine?.stop(reason = "destroyed", returnToParcly = false)
+        autoSyncEngine = null
         floatingBall?.hide()
         floatingBall = null
         if (instance === this) {
@@ -74,7 +107,8 @@ class DouyinAccessibilityService : AccessibilityService() {
     }
 
     fun refreshFloatingBallVisibility() {
-        val shouldShow = DouyinCaptureQueue.isFloatingBallEnabled(this) &&
+        val shouldShow = autoSyncEngine?.isRunning != true &&
+            DouyinCaptureQueue.isFloatingBallEnabled(this) &&
             currentPackageName in DouyinCaptureQueue.DOUYIN_PACKAGES &&
             Settings.canDrawOverlays(this)
         if (shouldShow) {

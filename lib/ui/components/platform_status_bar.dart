@@ -351,7 +351,8 @@ class _DouyinPlatformChip extends ConsumerWidget {
     final fontSize = emphasized ? 13.0 : 12.0;
 
     final isActive = captureState.hasAnyActiveChannel || activeCount > 0;
-    final showSpinner = syncing && activeCount > 0;
+    final showSpinner =
+        captureState.autoSyncRunning || (syncing && activeCount > 0);
 
     final Widget dot;
     if (showSpinner) {
@@ -363,7 +364,7 @@ class _DouyinPlatformChip extends ConsumerWidget {
           color: Color(0xFF161823),
         ),
       );
-    } else if (isActive) {
+    } else if (captureState.autoSyncReady || activeCount > 0) {
       dot = const Icon(
         Icons.check_circle,
         size: 12,
@@ -380,7 +381,7 @@ class _DouyinPlatformChip extends ConsumerWidget {
       );
     }
 
-    final label = isActive ? '抖音' : '抖音 导入';
+    final label = isActive ? '抖音' : '抖音 去开启';
     final textColor = isActive ? AppColors.textPrimary : AppColors.textSecondary;
 
     return Semantics(

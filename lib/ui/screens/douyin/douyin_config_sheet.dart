@@ -1,9 +1,10 @@
-/// 抖音商城来源配置与单号快速导入面板
+/// 抖音商城自动抓取与配置面板
 ///
-/// 抖音未开放 C 端网页版订单中心，本面板提供三合一入口：
-/// 1. 零权限手动/粘贴单号导入（立即接入 DouyinConnector 自动追物流）；
-/// 2. 剪贴板单号自动识别开关；
-/// 3. Android 无障碍「订单/物流页静默抓单」（可选手动悬浮球）与通知栏监听引导配置。
+/// 主路径对齐拼多多/淘宝体验：
+/// 1. 顶部主卡片：未授权时引导开启无障碍；已授权时提供「一键自动同步抖音订单」，
+///    自动拉起抖音/抖音商城进入「我的订单 → 待收货」逐单抓取物流并自动切回 Parcly；
+/// 2. 中间开关区：辅助静默识别、通知栏捕获、可选悬浮球与剪贴板识别；
+/// 3. 底部折叠备用区：手动粘贴运单号 / 物流文本（默认收起，不抢主视图）。
 library;
 
 import 'package:flutter/material.dart';
@@ -15,7 +16,6 @@ import '../../../core/parser/douyin_screen_parser.dart';
 import '../../components/platform_meta.dart';
 import '../../constants/app_constants.dart';
 import '../../providers/douyin_capture_provider.dart';
-import '../login/platform_login_flow.dart';
 
 class DouyinConfigSheet extends ConsumerStatefulWidget {
   const DouyinConfigSheet({super.key});
@@ -69,9 +69,11 @@ class _DouyinConfigSheetState extends ConsumerState<DouyinConfigSheet>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // 从系统无障碍/通知授权页返回后立即刷新权限状态
+    // 从系统无障碍/通知授权页或抖音自动同步返回后立即刷新状态
     if (state == AppLifecycleState.resumed && mounted) {
-      ref.read(douyinCaptureProvider.notifier).refreshPermissions();
+      final notifier = ref.read(douyinCaptureProvider.notifier);
+      notifier.refreshPermissions();
+      notifier.drainNativeCaptures(triggerFollowupSync: true);
     }
   }
 
@@ -97,12 +99,7 @@ class _DouyinConfigSheetState extends ConsumerState<DouyinConfigSheet>
     final text = data?.text?.trim() ?? '';
     if (text.isEmpty) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('剪贴板为空，请先在抖音物流页复制运单号'),
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
+      _showToast('剪贴板为空，请先在抖音物流页复制运单号');
       return;
     }
     _trackingCtrl.text = text;
@@ -121,397 +118,644 @@ class _DouyinConfigSheetState extends ConsumerState<DouyinConfigSheet>
           );
       if (!mounted) return;
       if (pkg == null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('未识别到有效快递单号或取件码，请检查输入'),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
+        _showToast('未识别出有效快递单号或取件码，请检查输入内容');
         return;
       }
-      HapticFeedback.mediumImpact();
-      final messenger = ScaffoldMessenger.of(context);
-      await Navigator.of(context).maybePop();
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text('已添加抖音包裹（${pkg.effectiveCourier.shortName}），正在同步物流'),
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
+      _trackingCtrl.clear();
+      _goodsCtrl.clear();
+      _phoneTailCtrl.clear();
+      setState(() => _preview = null);
+      _showToast('已添加抖音包裹（${pkg.effectiveCourier.shortName}），正在刷新物流');
+      Navigator.of(context).maybePop();
     } finally {
       if (mounted) setState(() => _submitting = false);
     }
   }
 
+  Future<void> _triggerAutoSync() async {
+    HapticFeedback.mediumImpact();
+    final notifier = ref.read(douyinCaptureProvider.notifier);
+    final res = await notifier.startAutoSync();
+    if (!mounted) return;
+    if (res.started) {
+      Navigator.of(context).maybePop();
+      return;
+    }
+    switch (res.reason) {
+      case 'accessibility_disabled':
+        _showToast('请先开启「Parcly 抖音自动同步」无障碍服务');
+        await notifier.openAccessibilitySettings();
+      case 'service_starting':
+        _showToast('无障碍服务正在启动，请稍等 2 秒再点一次，或在系统设置里重开一次开关');
+      case 'not_installed':
+        _showToast('未检测到本机安装抖音或抖音商城 App');
+      default:
+        _showToast('启动自动同步失败，请稍后重试');
+    }
+  }
+
+  void _showToast(String msg) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(douyinCaptureProvider);
+    final notifier = ref.read(douyinCaptureProvider.notifier);
     final activeCount = ref.watch(activeDouyinPackageCountProvider);
     final brandColor = platformBrandColor('douyin');
-    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
 
     return Padding(
       padding: EdgeInsets.only(bottom: bottomInset),
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(20, 4, 20, 24),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // 顶部标题栏
-            Row(
-              children: [
-                Container(
-                  width: 42,
-                  height: 42,
-                  decoration: BoxDecoration(
-                    color: brandColor,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const Icon(
-                    Icons.music_note_rounded,
-                    color: Colors.white,
-                    size: 22,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        '抖音商城来源',
-                        style: TextStyle(
-                          fontSize: 18,
-                          fontWeight: FontWeight.w700,
-                          color: AppColors.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        activeCount > 0
-                            ? '当前追踪中 $activeCount 件抖音包裹 · 数据仅存本机'
-                            : '免登录零互踢，入库单号后后台自动追物流',
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          color: AppColors.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-
-            const SizedBox(height: 18),
-
-            // 区块 1：快速导入运单号 / 物流文本
-            _SectionCard(
-              title: '快速导入抖音包裹',
-              subtitle: '在抖音订单物流页点「复制单号」，粘贴后自动追踪全程轨迹',
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  TextField(
-                    key: const ValueKey('douyin_tracking_input'),
-                    controller: _trackingCtrl,
-                    onChanged: _onInputChanged,
-                    minLines: 1,
-                    maxLines: 3,
-                    decoration: InputDecoration(
-                      hintText: '输入或粘贴运单号 / 抖音物流复制文本',
-                      hintStyle: const TextStyle(fontSize: 13.5),
-                      filled: true,
-                      fillColor: AppColors.background,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                        borderSide: BorderSide.none,
-                      ),
-                      suffixIcon: TextButton(
-                        onPressed: _pasteFromClipboard,
-                        child: const Text('粘贴'),
-                      ),
-                    ),
-                  ),
-                  if (_preview != null) ...[
-                    const SizedBox(height: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 6,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF34C759).withValues(alpha: 0.1),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(
-                            Icons.check_circle_rounded,
-                            size: 15,
-                            color: Color(0xFF34C759),
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              _buildPreviewText(_preview!),
-                              style: const TextStyle(
-                                fontSize: 12,
-                                color: Color(0xFF1F7A38),
-                                fontWeight: FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        flex: 3,
-                        child: TextField(
-                          key: const ValueKey('douyin_goods_input'),
-                          controller: _goodsCtrl,
-                          decoration: InputDecoration(
-                            hintText: '商品名（选填）',
-                            hintStyle: const TextStyle(fontSize: 13),
-                            filled: true,
-                            fillColor: AppColors.background,
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(10),
-                              borderSide: BorderSide.none,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        flex: 2,
-                        child: TextField(
-                          key: const ValueKey('douyin_phone_tail_input'),
-                          controller: _phoneTailCtrl,
-                          keyboardType: TextInputType.number,
-                          maxLength: 4,
-                          decoration: InputDecoration(
-                            hintText: '手机后4位',
-                            hintStyle: const TextStyle(fontSize: 13),
-                            counterText: '',
-                            filled: true,
-                            fillColor: AppColors.background,
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(10),
-                              borderSide: BorderSide.none,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: FilledButton.icon(
-                          key: const ValueKey('douyin_import_submit'),
-                          onPressed: _submitting ? null : _submitManualImport,
-                          style: FilledButton.styleFrom(
-                            backgroundColor: brandColor,
-                            padding: const EdgeInsets.symmetric(vertical: 12),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                          ),
-                          icon: const Icon(Icons.add_rounded, size: 18),
-                          label: const Text(
-                            '添加并追物流',
-                            style: TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      OutlinedButton.icon(
-                        onPressed: () async {
-                          HapticFeedback.lightImpact();
-                          final opened = await ref
-                              .read(douyinCaptureProvider.notifier)
-                              .openDouyinApp();
-                          if (!opened && context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('未检测到抖音或抖音商城 App'),
-                                behavior: SnackBarBehavior.floating,
-                              ),
-                            );
-                          }
-                        },
-                        style: OutlinedButton.styleFrom(
-                          foregroundColor: brandColor,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 12,
-                          ),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                        ),
-                        icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                        label: const Text('打开抖音'),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-
+            _buildHeader(brandColor, activeCount, state),
+            const SizedBox(height: 16),
+            _buildAutoSyncHeroCard(brandColor, state, notifier),
+            const SizedBox(height: 16),
+            _buildAutomationSettingsCard(brandColor, state, notifier),
             const SizedBox(height: 14),
-
-            // 区块 2：端侧自动采集通道
-            _SectionCard(
-              title: '自动捕获通道',
-              subtitle: '抖音无个人网页版订单中心，推荐开启「订单页静默抓单」实现无感入库',
-              child: Column(
-                children: [
-                  SwitchListTile.adaptive(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text(
-                      '剪贴板单号自动识别',
-                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-                    ),
-                    subtitle: const Text(
-                      '免权限 · 切回 Parcly 自动识别新复制的快递单号',
-                      style: TextStyle(fontSize: 12),
-                    ),
-                    value: state.clipboardAutoDetect,
-                    onChanged: (v) => ref
-                        .read(douyinCaptureProvider.notifier)
-                        .setClipboardAutoDetect(v),
-                  ),
-                  const Divider(height: 1),
-                  _PermissionRow(
-                    title: '抖音订单/物流页静默抓单',
-                    subtitle: state.permissions.accessibilityEnabled
-                        ? '已授权无障碍 · 仅在抖音及抖音商城内生效'
-                        : '打开抖音「查看物流」自动同步商品名、单号与轨迹（支持隐私号）',
-                    granted: state.permissions.accessibilityEnabled,
-                    switchValue: state.silentAccessibilityCapture,
-                    onToggleSwitch: (v) => ref
-                        .read(douyinCaptureProvider.notifier)
-                        .setSilentAccessibilityCapture(v),
-                    onRequestPermission: () => ref
-                        .read(douyinCaptureProvider.notifier)
-                        .openAccessibilitySettings(),
-                  ),
-                  if (state.permissions.accessibilityEnabled) ...[
-                    Padding(
-                      padding: const EdgeInsets.only(left: 12),
-                      child: SwitchListTile.adaptive(
-                        contentPadding: EdgeInsets.zero,
-                        title: const Text(
-                          '在抖音内显示右侧手动「抓」悬浮球',
-                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
-                        ),
-                        subtitle: Text(
-                          state.permissions.overlayEnabled
-                              ? '离开抖音自动隐藏，点击可强制抓取当前页'
-                              : '开启需授予悬浮窗权限，离开抖音自动隐藏',
-                          style: const TextStyle(fontSize: 11.5),
-                        ),
-                        value: state.floatingBallEnabled &&
-                            state.permissions.overlayEnabled,
-                        onChanged: (v) async {
-                          final notifier =
-                              ref.read(douyinCaptureProvider.notifier);
-                          if (v && !state.permissions.overlayEnabled) {
-                            await notifier.setFloatingBallEnabled(true);
-                            await notifier.openOverlaySettings();
-                          } else {
-                            await notifier.setFloatingBallEnabled(v);
-                          }
-                        },
-                      ),
-                    ),
-                  ],
-                  const Divider(height: 1),
-                  _PermissionRow(
-                    title: '通知栏发货与取件码监听',
-                    subtitle: state.permissions.notificationListenerEnabled
-                        ? '已授权通知使用权 · 后台捕获抖音推送与丰巢/兔喜/菜鸟取件码'
-                        : '后台自动捕获抖音发货通知及非菜鸟快递柜取件码',
-                    granted: state.permissions.notificationListenerEnabled,
-                    switchValue: state.notificationCaptureEnabled,
-                    onToggleSwitch: (v) => ref
-                        .read(douyinCaptureProvider.notifier)
-                        .setNotificationCaptureEnabled(v),
-                    onRequestPermission: () => ref
-                        .read(douyinCaptureProvider.notifier)
-                        .openNotificationListenerSettings(),
-                  ),
-                ],
-              ),
-            ),
-
-            if (activeCount > 0) ...[
-              const SizedBox(height: 14),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.tonalIcon(
-                  onPressed: () {
-                    HapticFeedback.lightImpact();
-                    Navigator.of(context).pop();
-                    syncSinglePlatform(ref, 'douyin');
-                  },
-                  icon: const Icon(Icons.sync_rounded, size: 18),
-                  label: Text('立即刷新 $activeCount 件抖音包裹物流'),
-                ),
-              ),
-            ],
+            _buildManualFallbackAccordion(brandColor),
           ],
         ),
       ),
     );
   }
 
-  String _buildPreviewText(DouyinParsedCapture parsed) {
+  Widget _buildHeader(
+    Color brandColor,
+    int activeCount,
+    DouyinCaptureState state,
+  ) {
+    return Row(
+      children: [
+        Container(
+          width: 42,
+          height: 42,
+          decoration: BoxDecoration(
+            color: brandColor.withValues(alpha: 0.1),
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Icon(platformIcon('douyin'), color: brandColor, size: 22),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Text(
+                    '抖音商城',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: state.autoSyncReady
+                          ? AppColors.statusPickedUp.withValues(alpha: 0.12)
+                          : Colors.black.withValues(alpha: 0.06),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Text(
+                      state.statusBadgeText,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: state.autoSyncReady
+                            ? AppColors.statusPickedUp
+                            : AppColors.textSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 2),
+              Text(
+                activeCount > 0
+                    ? '当前追踪中 $activeCount 个抖音包裹 · 轨迹后台自动刷新'
+                    : '复用本机已登录的抖音 App 自动抓单，不存密码、不互踢',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildAutoSyncHeroCard(
+    Color brandColor,
+    DouyinCaptureState state,
+    DouyinCaptureNotifier notifier,
+  ) {
+    final ready = state.autoSyncReady;
+    final running = state.autoSyncRunning;
+
+    return _SectionCard(
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                ready ? Icons.auto_mode_rounded : Icons.verified_user_outlined,
+                size: 18,
+                color: ready ? AppColors.statusPickedUp : brandColor,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  ready ? '一键自动抓取抖音待收货包裹' : '开启一次授权，免手动贴单号',
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            ready
+                ? '点击下方按钮后，会自动打开抖音/抖音商城进入「我的订单 → 待收货」逐单读取物流并切回 Parcly；单号入库后后续物流自动在后台刷新。'
+                : '抖音没有买家网页版，无法像拼多多/淘宝那样内嵌网页登录。开启 Android 无障碍后，可直接点一下自动进入本机已登录的抖音抓取全部待收货包裹。',
+            style: const TextStyle(
+              fontSize: 12.5,
+              height: 1.45,
+              color: AppColors.textSecondary,
+            ),
+          ),
+          if (state.lastAutoSyncSummary.isNotEmpty && !running) ...[
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: AppColors.statusPickedUp.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(
+                '上次结果：${state.lastAutoSyncSummary}',
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppColors.statusPickedUp,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 14),
+          if (!ready)
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                key: const ValueKey('douyin_enable_accessibility_btn'),
+                onPressed: () {
+                  HapticFeedback.lightImpact();
+                  notifier.openAccessibilitySettings();
+                },
+                icon: const Icon(Icons.accessibility_new_rounded, size: 18),
+                label: const Text('去开启无障碍授权（自动抓取抖音订单）'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: brandColor,
+                  padding: const EdgeInsets.symmetric(vertical: 13),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+            )
+          else if (running)
+            Row(
+              children: [
+                Expanded(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 11,
+                    ),
+                    decoration: BoxDecoration(
+                      color: brandColor.withValues(alpha: 0.07),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: brandColor,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            state.autoSyncStageText.isNotEmpty
+                                ? state.autoSyncStageText
+                                : '正在同步抖音订单…',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton.tonal(
+                  key: const ValueKey('douyin_stop_sync_btn'),
+                  onPressed: () => notifier.stopAutoSync(),
+                  style: FilledButton.styleFrom(
+                    foregroundColor: AppColors.statusRejected,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
+                  ),
+                  child: const Text('停止'),
+                ),
+              ],
+            )
+          else
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                key: const ValueKey('douyin_auto_sync_btn'),
+                onPressed: _triggerAutoSync,
+                icon: const Icon(Icons.sync_rounded, size: 19),
+                label: const Text('一键自动同步抖音订单'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: brandColor,
+                  padding: const EdgeInsets.symmetric(vertical: 13),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+            ),
+          if (ready && !state.permissions.overlayEnabled) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                const Icon(
+                  Icons.info_outline_rounded,
+                  size: 14,
+                  color: AppColors.textTertiary,
+                ),
+                const SizedBox(width: 6),
+                const Expanded(
+                  child: Text(
+                    '可选：授予悬浮窗权限后，同步期间会在屏幕上方显示进度与「停止」按钮',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: AppColors.textTertiary,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => notifier.openOverlaySettings(),
+                  style: TextButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 28),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text('去开启', style: TextStyle(fontSize: 11.5)),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAutomationSettingsCard(
+    Color brandColor,
+    DouyinCaptureState state,
+    DouyinCaptureNotifier notifier,
+  ) {
+    final perms = state.permissions;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Padding(
+          padding: EdgeInsets.only(left: 4, bottom: 8),
+          child: Text(
+            '辅助自动采集设置',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w600,
+              color: AppColors.textSecondary,
+            ),
+          ),
+        ),
+        _SectionCard(
+          child: Column(
+            children: [
+              SwitchListTile(
+                dense: true,
+                title: const Text(
+                  '浏览抖音订单页时顺手静默抓取',
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(
+                  perms.accessibilityEnabled
+                      ? '已授权无障碍 · 自己查看抖音物流页也会自动记录'
+                      : '需先开启上方无障碍授权',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+                value: state.silentAccessibilityCapture,
+                onChanged: (v) => notifier.setSilentAccessibilityCapture(v),
+              ),
+              const Divider(height: 1, indent: 16, endIndent: 16),
+              SwitchListTile(
+                dense: true,
+                title: const Text(
+                  '通知栏捕获（发货提醒 & 驿站取件码）',
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(
+                  perms.notificationListenerEnabled
+                      ? '已授权通知使用权 · 自动补齐取件码'
+                      : '未授权通知使用权，点击下方去开启',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+                value: state.notificationCaptureEnabled,
+                onChanged: (v) => notifier.setNotificationCaptureEnabled(v),
+              ),
+              if (!perms.notificationListenerEnabled)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton.icon(
+                      onPressed: () => notifier.openNotificationListenerSettings(),
+                      icon: const Icon(Icons.notifications_active_outlined, size: 15),
+                      label: const Text('去开启通知访问'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: brandColor,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        minimumSize: const Size(0, 32),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                    ),
+                  ),
+                ),
+              const Divider(height: 1, indent: 16, endIndent: 16),
+              SwitchListTile(
+                dense: true,
+                title: const Text(
+                  '抖音页右侧「抓」字悬浮球（可选）',
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(
+                  perms.overlayEnabled
+                      ? '仅在抖音前台显示，切离自动隐藏'
+                      : '开启需授予悬浮窗权限',
+                  style: const TextStyle(fontSize: 11.5),
+                ),
+                value: state.floatingBallEnabled,
+                onChanged: (v) async {
+                  await notifier.setFloatingBallEnabled(v);
+                  if (v && !perms.overlayEnabled && mounted) {
+                    await notifier.openOverlaySettings();
+                  }
+                },
+              ),
+              const Divider(height: 1, indent: 16, endIndent: 16),
+              SwitchListTile(
+                dense: true,
+                title: const Text(
+                  '剪贴板单号识别（备用）',
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+                ),
+                subtitle: const Text(
+                  '切回 Parcly 时若剪贴板有新单号，弹出确认条',
+                  style: TextStyle(fontSize: 11.5),
+                ),
+                value: state.clipboardAutoDetect,
+                onChanged: (v) => notifier.setClipboardAutoDetect(v),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 手动导入收起为底部折叠备用区，不再喧宾夺主
+  Widget _buildManualFallbackAccordion(Color brandColor) {
+    final preview = _preview;
+    return _SectionCard(
+      child: Theme(
+        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          key: const ValueKey('douyin_manual_fallback_tile'),
+          initiallyExpanded: false,
+          tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+          childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+          leading: const Icon(
+            Icons.edit_note_rounded,
+            size: 20,
+            color: AppColors.textSecondary,
+          ),
+          title: const Text(
+            '备用：手动粘贴运单号 / 物流文本',
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w600,
+              color: AppColors.textSecondary,
+            ),
+          ),
+          subtitle: const Text(
+            '顺丰需补 4 位手机尾号或单件临时补录时可用',
+            style: TextStyle(fontSize: 11.5, color: AppColors.textTertiary),
+          ),
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton.icon(
+                  onPressed: _pasteFromClipboard,
+                  icon: const Icon(Icons.content_paste_rounded, size: 15),
+                  label: const Text('从剪贴板粘贴'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: brandColor,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 30),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                ),
+              ],
+            ),
+            TextField(
+              key: const ValueKey('douyin_tracking_input'),
+              controller: _trackingCtrl,
+              onChanged: _onInputChanged,
+              maxLines: 3,
+              minLines: 2,
+              decoration: InputDecoration(
+                hintText: '直接粘贴运单号，或整段复制抖音物流详情文本',
+                hintStyle: const TextStyle(fontSize: 13),
+                filled: true,
+                fillColor: AppColors.background,
+                contentPadding: const EdgeInsets.all(12),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+            if (preview != null) ...[
+              const SizedBox(height: 8),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: AppColors.statusPickedUp.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  _formatPreviewSummary(preview),
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: AppColors.statusPickedUp,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  flex: 3,
+                  child: TextField(
+                    key: const ValueKey('douyin_goods_input'),
+                    controller: _goodsCtrl,
+                    decoration: InputDecoration(
+                      hintText: '商品备注（可选）',
+                      hintStyle: const TextStyle(fontSize: 12.5),
+                      filled: true,
+                      fillColor: AppColors.background,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  flex: 2,
+                  child: TextField(
+                    key: const ValueKey('douyin_phone_tail_input'),
+                    controller: _phoneTailCtrl,
+                    keyboardType: TextInputType.number,
+                    maxLength: 4,
+                    decoration: InputDecoration(
+                      counterText: '',
+                      hintText: '手机后4位(顺丰)',
+                      hintStyle: const TextStyle(fontSize: 12),
+                      filled: true,
+                      fillColor: AppColors.background,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 10,
+                      ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(10),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                key: const ValueKey('douyin_import_submit'),
+                onPressed: _submitting || _trackingCtrl.text.trim().isEmpty
+                    ? null
+                    : _submitManualImport,
+                icon: _submitting
+                    ? const SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Icon(Icons.add_box_outlined, size: 18),
+                label: const Text('加入包裹列表并追踪物流'),
+                style: FilledButton.styleFrom(
+                  backgroundColor: brandColor,
+                  padding: const EdgeInsets.symmetric(vertical: 11),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _formatPreviewSummary(DouyinParsedCapture p) {
     final parts = <String>[];
-    if (parsed.courier != CourierType.other) {
-      parts.add(parsed.courier.displayName);
+    if (p.courier != CourierType.other) {
+      parts.add(p.courier.displayName);
     }
-    if (parsed.hasTracking) {
-      parts.add('单号 ${parsed.trackingNumber}');
+    if (p.hasTracking) {
+      parts.add('单号 ${p.trackingNumber}');
     }
-    if (parsed.hasPickupCode) {
-      parts.add('取件码 ${parsed.pickupCode}');
+    if (p.hasPickupCode) {
+      parts.add('取件码 ${p.pickupCode}');
+    }
+    if (p.stationName.isNotEmpty) {
+      parts.add(p.stationName);
     }
     return '已识别：${parts.join(' · ')}';
   }
 }
 
 class _SectionCard extends StatelessWidget {
-  final String title;
-  final String subtitle;
   final Widget child;
+  final EdgeInsetsGeometry? padding;
 
-  const _SectionCard({
-    required this.title,
-    required this.subtitle,
-    required this.child,
-  });
+  const _SectionCard({required this.child, this.padding});
 
   @override
   Widget build(BuildContext context) {
@@ -519,102 +763,7 @@ class _SectionCard extends StatelessWidget {
       color: Colors.white,
       borderRadius: BorderRadius.circular(16),
       clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              title,
-              style: const TextStyle(
-                fontSize: 14.5,
-                fontWeight: FontWeight.w700,
-                color: AppColors.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 3),
-            Text(
-              subtitle,
-              style: const TextStyle(
-                fontSize: 12,
-                color: AppColors.textSecondary,
-              ),
-            ),
-            const SizedBox(height: 10),
-            child,
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _PermissionRow extends StatelessWidget {
-  final String title;
-  final String subtitle;
-  final bool granted;
-  final bool switchValue;
-  final ValueChanged<bool> onToggleSwitch;
-  final VoidCallback onRequestPermission;
-
-  const _PermissionRow({
-    required this.title,
-    required this.subtitle,
-    required this.granted,
-    required this.switchValue,
-    required this.onToggleSwitch,
-    required this.onRequestPermission,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: AppColors.textSecondary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          if (granted)
-            Switch.adaptive(
-              value: switchValue,
-              onChanged: onToggleSwitch,
-            )
-          else
-            FilledButton.tonal(
-              onPressed: onRequestPermission,
-              style: FilledButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                minimumSize: Size.zero,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              child: const Text(
-                '去开启',
-                style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-              ),
-            ),
-        ],
-      ),
+      child: padding != null ? Padding(padding: padding!, child: child) : child,
     );
   }
 }
