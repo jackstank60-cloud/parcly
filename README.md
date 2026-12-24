@@ -45,7 +45,7 @@ Parcly 聚合拼多多、京东、淘宝 / 天猫以及**抖音商城**的真实
 
 ## 下载安装
 
-正式版见 [Releases](https://github.com/Granter-z/parcly/releases/latest)。按机型选包：
+正式版见 [Releases](https://github.com/jackstank60-cloud/parcly/releases/latest)。按机型选包：
 
 | 文件 | 适用 |
 | --- | --- |
