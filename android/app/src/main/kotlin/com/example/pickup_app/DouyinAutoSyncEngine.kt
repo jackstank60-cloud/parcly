@@ -14,17 +14,15 @@ import android.widget.Toast
 /**
  * 抖音 / 抖音商城「一键自动同步订单」无障碍状态机引擎（纯本地、仅读物流）。
  *
- * 工作流程：
- * 1. 自动拉起已安装的抖音商城 App（优先）或抖音 App；
- * 2. 自动导航至「我的订单 -> 待收货」；
- * 3. 在待收货列表中依次定位未访问订单卡片，记录商品标题上下文并点击「查看物流」；
- * 4. 在物流详情页提取整页文本树并入队 [DouyinCaptureQueue]，随即返回列表继续下一单；
- * 5. 自动上滑翻页（最多 4 页 / 15 单），到底或完成或超时（65s）后自动切回 Parcly。
+ * 兼容两套主流入口：
+ * - 抖音商城独立版（com.ss.android.ugc.livelite）：底栏「我」→「待收货 / 我的订单」→ 逐单「查看物流」；
+ * - 抖音主 App / 极速版（com.ss.android.ugc.aweme / .lite）：底栏「商城 / 我」→「我的订单 → 待收货」→ 逐单「查看物流」。
  *
- * 安全护栏：
- * - 严格正向点击白名单，绝不点击付款/确认收货/删除/取消/客服/购买等任何交易按钮；
- * - 顶部悬浮条提供「停止」按钮随时可中断；
- * - 所有数据仅落盘本机，无网络上报。
+ * 关键兼容性设计：
+ * 1. 兼容字节系 TalkBack 文案格式（如「我，按钮」「待收货 2」「查看物流，按钮」），不只做死板全等匹配；
+ * 2. 区分带底栏的首页/个人页与订单列表页，避免误点左上角静态「抖音商城」标题；
+ * 3. 若 ACTION_CLICK 后页面无变化，自动改用坐标手势轻触（绕过自定义 View 吞掉无障碍点击的问题）；
+ * 4. 严格正向点击白名单，绝不触碰付款/确认收货/删除/取消/购买等任何交易按钮。
  */
 class DouyinAutoSyncEngine(
     private val service: DouyinAccessibilityService
@@ -59,7 +57,9 @@ class DouyinAutoSyncEngine(
     private var scrollCount: Int = 0
     private var navAttemptCount: Int = 0
     private var stuckTicks: Int = 0
+    private var lastNavScreenHash: Int = 0
     private var lastListFingerprint: Int = 0
+    private var forceGestureNextTap: Boolean = false
     private var tappedMallOnce: Boolean = false
     private var tappedProfileOnce: Boolean = false
     private var tappedPendingTab: Boolean = false
@@ -108,7 +108,6 @@ class DouyinAutoSyncEngine(
             )
         }
 
-        // 重置会话状态
         startedAtMs = System.currentTimeMillis()
         phaseEnteredAtMs = startedAtMs
         targetPackage = resolvedPkg
@@ -116,7 +115,9 @@ class DouyinAutoSyncEngine(
         scrollCount = 0
         navAttemptCount = 0
         stuckTicks = 0
+        lastNavScreenHash = 0
         lastListFingerprint = 0
+        forceGestureNextTap = false
         tappedMallOnce = false
         tappedProfileOnce = false
         tappedPendingTab = false
@@ -195,7 +196,6 @@ class DouyinAutoSyncEngine(
         }
     }
 
-    /** 收到窗口或内容事件时可小幅提前唤醒，但不打断最小冷却 */
     fun onWindowEvent(packageName: String) {
         if (!isRunning) return
         if (phase == Phase.LAUNCHING && packageName in DouyinCaptureQueue.DOUYIN_PACKAGES) {
@@ -264,22 +264,33 @@ class DouyinAutoSyncEngine(
     private fun handleNavToOrders(root: AccessibilityNodeInfo, now: Long) {
         val lines = collectLines(root)
         val joined = lines.joinToString("\n")
+        val screenHash = joined.hashCode()
+        val sameAsLastScreen = (screenHash == lastNavScreenHash)
+        lastNavScreenHash = screenHash
+        // 如果上一拍点击后画面纹丝不动，本拍改用坐标手势穿透点击
+        forceGestureNextTap = sameAsLastScreen
 
-        // 0) 如果用户上次正好停在物流详情页，先直接顺手抓下来再返回订单列表
-        if (looksLikeLogisticsDetailPage(joined)) {
+        val hasBottomNav = hasBottomNavShell(root)
+
+        // 0) 如果用户上次正好停在物流详情页，顺手抓下来再返回
+        if (!hasBottomNav && looksLikeLogisticsDetailPage(joined)) {
             captureCurrentLogistics(lines)
             service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-            transitionTo(Phase.NAV_TO_ORDERS, "已顺手读取当前物流页，返回订单列表…")
+            transitionTo(Phase.NAV_TO_ORDERS, "已读取当前物流页，返回订单列表…")
             return
         }
 
-        // 1) 已经在「我的订单」页面：切到「待收货」标签后开始扫描
-        if (looksLikeOrderListPage(lines, joined)) {
+        // 1) 已经在真正的「我的订单」列表页（不含底部主导航栏）
+        if (!hasBottomNav && looksLikeOrderListPage(lines, joined)) {
             if (!tappedPendingTab) {
-                val pendingNode = findBestClickableText(root, listOf("待收货", "待收货/使用"))
-                if (pendingNode != null) {
+                val pendingTab = findBestClickableText(
+                    root,
+                    labels = listOf("待收货", "待收货/使用"),
+                    maxBottomY = (screenHeight() * 0.34f).toInt()
+                ) ?: findBestClickableText(root, listOf("待收货", "待收货/使用"))
+                if (pendingTab != null) {
                     tappedPendingTab = true
-                    clickNodeOrGesture(pendingNode.node, pendingNode.bounds)
+                    performClick(pendingTab)
                     transitionTo(Phase.SCAN_ORDER_LIST, "已进入待收货，正在扫描在途包裹…")
                     return
                 }
@@ -288,78 +299,117 @@ class DouyinAutoSyncEngine(
             return
         }
 
-        // 2) 先关闭开屏广告/升级弹窗/引导层
+        // 2) 关闭开屏广告/升级弹窗（仅在非订单页）
         val popupClose = findBestClickableText(
             root,
             listOf("跳过", "跳过广告", "以后再说", "暂不更新", "暂不", "我知道了")
         )
         if (popupClose != null) {
-            clickNodeOrGesture(popupClose.node, popupClose.bounds)
+            performClick(popupClose)
             return
         }
 
-        // 3) 页面上已经能看到「我的订单」或「全部订单」：直接点！
+        // 3) 已经在「我 / 我的」个人页（带底栏，且屏幕上已经出现「待收货」或「我的订单」）：
+        //    优先直接点「待收货」一步直达待收货列表！
+        val directPendingOnProfile = findBestClickableText(
+            root,
+            labels = listOf("待收货", "待收货/使用"),
+            maxBottomY = (screenHeight() * 0.80f).toInt()
+        )
+        if (directPendingOnProfile != null) {
+            navAttemptCount++
+            tappedPendingTab = true
+            updateStage("正在进入「待收货」…")
+            performClick(directPendingOnProfile)
+            return
+        }
+
         val myOrders = findBestClickableText(
             root,
-            listOf("我的订单", "全部订单", "商城订单")
+            labels = listOf("我的订单", "全部订单", "全部", "商城订单"),
+            maxBottomY = (screenHeight() * 0.80f).toInt()
         )
-        if (myOrders != null) {
+        // 排除商城推荐流里的「全部」分类标签，只在看到订单字样或非推荐首页时点「全部」
+        if (myOrders != null && (myOrders.label != "全部" || joined.contains("我的订单") || joined.contains("待付款"))) {
             navAttemptCount++
             updateStage("正在打开「我的订单」…")
-            clickNodeOrGesture(myOrders.node, myOrders.bounds)
+            performClick(myOrders)
             return
         }
 
-        // 4) 抖音商城独立版通常底栏有「我的」，抖音主 App 顶/底栏有「商城」和「我」
-        val isMallApp = targetPackage == "com.ss.android.ugc.livelite"
-        if (!isMallApp && !tappedMallOnce) {
-            val mallTab = findBestClickableText(root, listOf("商城", "抖音商城"))
-            if (mallTab != null) {
-                tappedMallOnce = true
-                navAttemptCount++
-                updateStage("正在进入抖音商城…")
-                clickNodeOrGesture(mallTab.node, mallTab.bounds)
-                return
-            }
-        }
+        // 4) 处于带底栏的主页面（如抖音商城首页：发现 / 消息 / 购物车 / 我，或抖音首页）
+        val isMallApp = targetPackage == "com.ss.android.ugc.livelite" ||
+            (joined.contains("购物车") && joined.contains("发现"))
 
-        if (!tappedProfileOnce) {
-            val profileTab = findBestClickableText(root, listOf("我的", "我"))
+        if (isMallApp) {
+            // 抖音商城独立版：直接点右下角底栏「我」tab（绝不点左上角静态「抖音商城」Logo）
+            val profileTab = findBottomTab(root, listOf("我", "我的"))
             if (profileTab != null) {
                 tappedProfileOnce = true
                 navAttemptCount++
-                updateStage("正在进入「我」查找我的订单…")
-                clickNodeOrGesture(profileTab.node, profileTab.bounds)
+                updateStage("正在点击底栏「我」…")
+                performClick(profileTab)
                 return
+            }
+            // 若抖音商城底栏节点未暴露「我」文本，但已看到底栏「发现/消息/购物车」，按同一行最右侧坐标点击「我」
+            if (hasBottomNav) {
+                tappedProfileOnce = true
+                navAttemptCount++
+                updateStage("正在切换到底栏「我」…")
+                val refTab = findBottomTab(root, listOf("购物车", "消息", "发现"))
+                val tapY = refTab?.bounds?.exactCenterY() ?: (screenHeight() * 0.945f)
+                dispatchTap(screenWidth() * 0.90f, tapY)
+                return
+            }
+        } else {
+            // 抖音主 App：优先点「我」或顶/底栏「商城」
+            if (!tappedProfileOnce) {
+                val profileTab = findBottomTab(root, listOf("我", "我的"))
+                if (profileTab != null) {
+                    tappedProfileOnce = true
+                    navAttemptCount++
+                    updateStage("正在进入「我」查找我的订单…")
+                    performClick(profileTab)
+                    return
+                }
+            }
+            if (!tappedMallOnce) {
+                val mallTab = findBestClickableText(
+                    root,
+                    labels = listOf("商城", "抖音商城"),
+                    minTopY = (screenHeight() * 0.12f).toInt() // 避开左上角不可点静态 Logo
+                )
+                if (mallTab != null) {
+                    tappedMallOnce = true
+                    navAttemptCount++
+                    updateStage("正在进入抖音商城…")
+                    performClick(mallTab)
+                    return
+                }
             }
         }
 
-        // 5) 如果在「我」主页仍未看到「我的订单」，尝试点「抖音商城」入口或右上角侧边栏菜单
-        val mallEntry = findBestClickableText(root, listOf("抖音商城", "商城"))
-        if (mallEntry != null && navAttemptCount < 6) {
-            navAttemptCount++
-            updateStage("正在进入抖音商城入口…")
-            clickNodeOrGesture(mallEntry.node, mallEntry.bounds)
-            return
-        }
-
+        // 5) 在「我」主页仍未看到「我的订单」时，尝试点右上角侧边栏菜单（三条杠）
         val menuNode = findNodeByContentDesc(root, listOf("更多", "菜单", "侧边栏", "功能菜单"))
         if (menuNode != null && navAttemptCount < 8) {
             navAttemptCount++
             updateStage("正在展开侧边栏查找我的订单…")
-            clickNodeOrGesture(menuNode.node, menuNode.bounds)
+            performClick(menuNode)
             return
         }
 
-        // 兜底：若卡在某个二级页，轻按一次返回重试
+        // 6) 若卡在子页或弹窗，轻按一次返回重试
         stuckTicks++
         if (stuckTicks >= 3 && navAttemptCount < 10) {
             stuckTicks = 0
             navAttemptCount++
-            tappedMallOnce = false
-            tappedProfileOnce = false
-            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-        } else if (now - phaseEnteredAtMs > 22_000L) {
+            if (!hasBottomNav) {
+                service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+            } else {
+                tappedProfileOnce = false
+                tappedMallOnce = false
+            }
+        } else if (now - phaseEnteredAtMs > 24_000L) {
             stop(reason = "timeout", returnToParcly = true)
         }
     }
@@ -372,20 +422,19 @@ class DouyinAutoSyncEngine(
 
         val lines = collectLines(root)
         val joined = lines.joinToString("\n")
+        val hasBottomNav = hasBottomNavShell(root)
 
-        // 如果已经在物流详情页（例如上次点击较慢才跳转）
-        if (looksLikeLogisticsDetailPage(joined)) {
+        if (!hasBottomNav && looksLikeLogisticsDetailPage(joined)) {
             transitionTo(Phase.WAIT_LOGISTICS, "正在读取物流详情…")
             return
         }
 
-        // 如果意外退出了订单列表页，切回导航阶段
-        if (!looksLikeOrderListPage(lines, joined) && !tappedMoreWaitingPopup) {
-            transitionTo(Phase.NAV_TO_ORDERS, "重新定位我的订单页…")
+        // 若仍停留在带底栏的「我」主页，退回 NAV_TO_ORDERS 继续点进待收货
+        if (hasBottomNav || (!looksLikeOrderListPage(lines, joined) && !tappedMoreWaitingPopup)) {
+            transitionTo(Phase.NAV_TO_ORDERS, "正在进入待收货列表…")
             return
         }
 
-        // 明确的空列表提示
         if (joined.contains("暂无相关订单") || joined.contains("暂无订单") || joined.contains("还没有相关订单")) {
             stop(
                 reason = if (capturedCount > 0) "completed" else "no_orders",
@@ -394,14 +443,16 @@ class DouyinAutoSyncEngine(
             return
         }
 
-        // 1) 查找当前屏幕所有「查看物流 / 物流详情」按钮
-        val logisticsButtons = findAllNodesByExactOrContains(
+        val textBoxes = collectTextWithBounds(root)
+
+        // 1) 优先查找当前屏幕所有「查看物流 / 物流详情」按钮
+        val logisticsButtons = findAllNodesByLabel(
             root,
-            exactLabels = listOf("查看物流", "物流详情", "物流信息", "查看进度")
+            labels = listOf("查看物流", "物流详情", "物流信息", "查看进度"),
+            minTopY = (screenHeight() * 0.12f).toInt()
         )
         tappedMoreWaitingPopup = false
 
-        val textBoxes = collectTextWithBounds(root)
         for (btn in logisticsButtons) {
             val goodsHint = inferNearbyGoodsTitle(btn.bounds, textBoxes)
             val sig = buildCardSignature(goodsHint, btn.bounds)
@@ -410,15 +461,19 @@ class DouyinAutoSyncEngine(
             visitedCardSignatures.add(sig)
             pendingGoodsHint = goodsHint
             logisticsSettleSeen = false
+            forceGestureNextTap = false
             updateStage("正在读取第 ${capturedCount + 1} 个包裹物流…")
-            clickNodeOrGesture(btn.node, btn.bounds)
+            performClick(btn)
             transitionTo(Phase.WAIT_LOGISTICS, "正在打开物流详情…")
             return
         }
 
-        // 2) 部分抖音版本把「查看物流」折叠在订单卡片的「更多」弹窗中
-        val moreButtons = findAllNodesByExactOrContains(root, exactLabels = listOf("更多"))
-            .filter { it.bounds.top > 260 } // 排除顶部标题栏「更多」菜单
+        // 2) 部分抖音版本把「查看物流」折叠在订单卡片左下角的「更多」弹窗中
+        val moreButtons = findAllNodesByLabel(
+            root,
+            labels = listOf("更多"),
+            minTopY = (screenHeight() * 0.16f).toInt()
+        )
         for (moreBtn in moreButtons) {
             val goodsHint = inferNearbyGoodsTitle(moreBtn.bounds, textBoxes)
             val sig = "MORE|" + buildCardSignature(goodsHint, moreBtn.bounds)
@@ -427,11 +482,29 @@ class DouyinAutoSyncEngine(
             visitedCardSignatures.add(sig)
             pendingGoodsHint = goodsHint
             tappedMoreWaitingPopup = true
-            clickNodeOrGesture(moreBtn.node, moreBtn.bounds)
+            forceGestureNextTap = false
+            performClick(moreBtn)
             return
         }
 
-        // 3) 检查是否已经滑到列表底部
+        // 3) 兼容无「查看物流」按钮但卡片内展示物流摘要条（如「运输中」「派送中」「待取件」「已到达」）的布局
+        val logisticsPreviewNodes = findLogisticsPreviewNodes(root)
+        for (preview in logisticsPreviewNodes) {
+            val goodsHint = inferNearbyGoodsTitle(preview.bounds, textBoxes)
+            val sig = "ROW|" + buildCardSignature(goodsHint, preview.bounds)
+            if (sig in visitedCardSignatures) continue
+
+            visitedCardSignatures.add(sig)
+            pendingGoodsHint = goodsHint
+            logisticsSettleSeen = false
+            forceGestureNextTap = true
+            updateStage("正在点开第 ${capturedCount + 1} 个包裹轨迹…")
+            performClick(preview)
+            transitionTo(Phase.WAIT_LOGISTICS, "正在打开物流详情…")
+            return
+        }
+
+        // 4) 检查是否到达列表底部
         val reachedEnd = joined.contains("没有更多") ||
             joined.contains("已经到底") ||
             joined.contains("猜你喜欢") ||
@@ -442,7 +515,7 @@ class DouyinAutoSyncEngine(
             return
         }
 
-        // 4) 向下翻页扫描更多待收货包裹
+        // 5) 向下翻页扫描更多待收货包裹
         lastListFingerprint = fp
         scrollCount++
         updateStage("正在向下翻页扫描（第 ${scrollCount + 1} 页）…")
@@ -455,7 +528,6 @@ class DouyinAutoSyncEngine(
         val joined = lines.joinToString("\n")
 
         if (looksLikeLogisticsDetailPage(joined)) {
-            // 等待 1 个 tick 让 Lynx 物流轨迹与运单号完全渲染稳定
             if (!logisticsSettleSeen && (now - phaseEnteredAtMs) < 1_400L) {
                 logisticsSettleSeen = true
                 return
@@ -466,7 +538,6 @@ class DouyinAutoSyncEngine(
             return
         }
 
-        // 若超时仍未进入物流页（例如虚拟商品或点击未命中），返回列表继续下一单
         if (now - phaseEnteredAtMs > 4_200L) {
             if (!looksLikeOrderListPage(lines, joined)) {
                 service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
@@ -479,7 +550,7 @@ class DouyinAutoSyncEngine(
         val lines = collectLines(root)
         val joined = lines.joinToString("\n")
 
-        if (looksLikeOrderListPage(lines, joined)) {
+        if (!hasBottomNavShell(root) && looksLikeOrderListPage(lines, joined)) {
             transitionTo(Phase.SCAN_ORDER_LIST, "已抓取 $capturedCount 个，继续扫描…")
             return
         }
@@ -503,7 +574,7 @@ class DouyinAutoSyncEngine(
         val enqueued = DouyinCaptureQueue.enqueue(
             context = service,
             source = "accessibility_auto_sync",
-            packageName = targetPackage.ifBlank { "com.ss.android.ugc.aweme" },
+            packageName = targetPackage.ifBlank { "com.ss.android.ugc.livelite" },
             lines = enriched,
             force = true
         )
@@ -517,6 +588,7 @@ class DouyinAutoSyncEngine(
         phase = next
         phaseEnteredAtMs = System.currentTimeMillis()
         stuckTicks = 0
+        forceGestureNextTap = false
         updateStage(message)
     }
 
@@ -571,9 +643,38 @@ class DouyinAutoSyncEngine(
         }
     }
 
+    private fun screenWidth(): Int = service.resources.displayMetrics.widthPixels.coerceAtLeast(1)
+    private fun screenHeight(): Int = service.resources.displayMetrics.heightPixels.coerceAtLeast(1)
+
+    /** 检测底部主导航栏（发现/消息/购物车/我/首页/朋友/商城），用于把主框架页和订单列表页明确区分开 */
+    private fun hasBottomNavShell(root: AccessibilityNodeInfo): Boolean {
+        val bottomThreshold = (screenHeight() * 0.78f).toInt()
+        val navKeywords = listOf("发现", "消息", "购物车", "我", "我的", "首页", "朋友", "商城")
+        val hits = HashSet<String>()
+
+        fun dfs(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 24 || hits.size >= 2) return
+            val t = node.text?.toString()?.trim().orEmpty()
+            val d = node.contentDescription?.toString()?.trim().orEmpty()
+            val matched = navKeywords.firstOrNull { kw -> matchesLabel(t, kw) || matchesLabel(d, kw) }
+            if (matched != null && node.isVisibleToUser) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                if (rect.top >= bottomThreshold && rect.height() > 6) {
+                    hits.add(matched)
+                }
+            }
+            for (i in 0 until node.childCount) {
+                dfs(node.getChild(i), depth + 1)
+            }
+        }
+        dfs(root, 0)
+        return hits.size >= 2
+    }
+
     private fun looksLikeOrderListPage(lines: List<String>, joined: String): Boolean {
         val tabs = listOf("全部", "待付款", "待发货", "待收货", "待评价", "售后")
-        val tabHits = tabs.count { t -> lines.any { it == t || it.startsWith("$t ") } }
+        val tabHits = tabs.count { t -> lines.any { matchesLabel(it, t) } }
         if (tabHits >= 3) return true
         return (joined.contains("我的订单") || joined.contains("搜索我的订单")) &&
             (joined.contains("待收货") || joined.contains("查看物流"))
@@ -584,6 +685,31 @@ class DouyinAutoSyncEngine(
         val strongAnchors = listOf("物流详情", "物流跟踪", "运单号", "快递单号", "官方物流", "取件码", "签收")
         val hits = strongAnchors.count { joined.contains(it) }
         return hits >= 2 || (hits >= 1 && (joined.contains("复制") || joined.contains("快递") || joined.contains("速递") || joined.contains("驿站")))
+    }
+
+    /**
+     * 兼容字节系无障碍标签格式：
+     * - 精确匹配：「我」「待收货」「查看物流」
+     * - 前置/后置角标与 TalkBack 后缀：「2\n待收货」「我，按钮」「我，未选中」「待收货 2」「待收货(1)」「查看物流，按钮」
+     */
+    private fun matchesLabel(candidate: String, target: String): Boolean {
+        val s = candidate.trim().replaceFirst(LEADING_BADGE_REGEX, "")
+        if (s.isEmpty()) return false
+        if (s.equals(target, ignoreCase = true)) return true
+        if (!s.startsWith(target, ignoreCase = true)) return false
+        if (s.length > target.length + 14) return false
+        val next = s[target.length]
+        return next == ' ' ||
+            next == '，' ||
+            next == ',' ||
+            next == '、' ||
+            next == '(' ||
+            next == '（' ||
+            next == '/' ||
+            next == '>' ||
+            next == '·' ||
+            next == '\n' ||
+            next.isDigit()
     }
 
     private fun collectLines(root: AccessibilityNodeInfo): List<String> {
@@ -621,7 +747,6 @@ class DouyinAutoSyncEngine(
         return out
     }
 
-    /** 根据「查看物流」按钮上方邻近卡片区域推断商品标题，弥补部分物流页不重复展示商品名的情况 */
     private fun inferNearbyGoodsTitle(btnBounds: Rect, textBoxes: List<Pair<String, Rect>>): String {
         val topBound = (btnBounds.top - 520).coerceAtLeast(120)
         val candidates = textBoxes.filter { (txt, rect) ->
@@ -651,36 +776,83 @@ class DouyinAutoSyncEngine(
         return "P|$scrollCount|${bounds.top / 90}"
     }
 
-    private fun findBestClickableText(
+    /** 专用于查找屏幕底栏 tab（如底栏右下角的「我」） */
+    private fun findBottomTab(
         root: AccessibilityNodeInfo,
         labels: List<String>
     ): ClickableCandidate? {
-        val matches = findAllNodesByExactOrContains(root, exactLabels = labels)
+        val minTopY = (screenHeight() * 0.78f).toInt()
+        val matches = findAllNodesByLabel(root, labels = labels, minTopY = minTopY)
         if (matches.isEmpty()) return null
-        // 按 labels 优先级排序
+        // 底栏「我」在最右侧，优先选最靠右的匹配项
+        return matches.maxByOrNull { it.bounds.centerX() }
+    }
+
+    private fun findBestClickableText(
+        root: AccessibilityNodeInfo,
+        labels: List<String>,
+        minTopY: Int = 0,
+        maxBottomY: Int = Int.MAX_VALUE
+    ): ClickableCandidate? {
+        val matches = findAllNodesByLabel(
+            root,
+            labels = labels,
+            minTopY = minTopY,
+            maxBottomY = maxBottomY
+        )
+        if (matches.isEmpty()) return null
         return matches.minByOrNull { c ->
             val idx = labels.indexOfFirst { it.equals(c.label, ignoreCase = true) }
             if (idx >= 0) idx else labels.size
         }
     }
 
-    private fun findAllNodesByExactOrContains(
+    private fun findAllNodesByLabel(
         root: AccessibilityNodeInfo,
-        exactLabels: List<String>
+        labels: List<String>,
+        minTopY: Int = 0,
+        maxBottomY: Int = Int.MAX_VALUE
     ): List<ClickableCandidate> {
         val out = mutableListOf<ClickableCandidate>()
         fun dfs(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 28) return
             val t = node.text?.toString()?.trim().orEmpty()
             val d = node.contentDescription?.toString()?.trim().orEmpty()
-            val hit = exactLabels.firstOrNull { label ->
-                t.equals(label, ignoreCase = true) || d.equals(label, ignoreCase = true)
-            }
+            val hit = labels.firstOrNull { label -> matchesLabel(t, label) || matchesLabel(d, label) }
             if (hit != null && node.isVisibleToUser) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
-                if (rect.width() > 8 && rect.height() > 8) {
+                if (rect.width() > 8 &&
+                    rect.height() > 8 &&
+                    rect.top >= minTopY &&
+                    rect.bottom <= maxBottomY
+                ) {
                     out.add(ClickableCandidate(node = node, label = hit, bounds = rect))
+                }
+            }
+            for (i in 0 until node.childCount) {
+                dfs(node.getChild(i), depth + 1)
+            }
+        }
+        dfs(root, 0)
+        return out.sortedBy { it.bounds.top }
+    }
+
+    /** 查找订单卡片内嵌的物流状态摘要条（兜底无独立「查看物流」按钮的卡片布局） */
+    private fun findLogisticsPreviewNodes(root: AccessibilityNodeInfo): List<ClickableCandidate> {
+        val minY = (screenHeight() * 0.16f).toInt()
+        val maxY = (screenHeight() * 0.86f).toInt()
+        val keywords = listOf("运输中", "派送中", "正在派件", "待取件", "已到达", "已揽收", "已发出")
+        val out = mutableListOf<ClickableCandidate>()
+
+        fun dfs(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 28) return
+            val label = node.text?.toString()?.trim().orEmpty()
+            if (label.length in 6..80 && keywords.any { label.contains(it) } && node.isVisibleToUser) {
+                val rect = Rect()
+                node.getBoundsInScreen(rect)
+                if (rect.top in minY..maxY && rect.width() > 120 && rect.height() > 16) {
+                    out.add(ClickableCandidate(node = node, label = label, bounds = rect))
                 }
             }
             for (i in 0 until node.childCount) {
@@ -702,7 +874,6 @@ class DouyinAutoSyncEngine(
             if (d.isNotEmpty() && keywords.any { d.contains(it) } && node.isVisibleToUser) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
-                // 侧边栏菜单通常在屏幕右上区域
                 if (rect.top in 0..380 && rect.width() > 8 && rect.height() > 8) {
                     found = ClickableCandidate(node = node, label = d, bounds = rect)
                     return
@@ -714,6 +885,14 @@ class DouyinAutoSyncEngine(
         }
         dfs(root, 0)
         return found
+    }
+
+    private fun performClick(target: ClickableCandidate) {
+        if (forceGestureNextTap) {
+            dispatchTap(target.bounds.exactCenterX(), target.bounds.exactCenterY())
+            return
+        }
+        clickNodeOrGesture(target.node, target.bounds)
     }
 
     /** 优先走无障碍节点点击；若 Lynx 自定义节点不可点击，退回坐标手势轻触 */
@@ -735,7 +914,7 @@ class DouyinAutoSyncEngine(
     }
 
     private fun dispatchTap(x: Float, y: Float) {
-        if (x <= 0f || y <= 0f) return
+        if (x <= 0f || y <= 0f || x >= screenWidth() || y >= screenHeight()) return
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 65L)
         val gesture = GestureDescription.Builder().addStroke(stroke).build()
@@ -743,10 +922,9 @@ class DouyinAutoSyncEngine(
     }
 
     private fun performSwipeUp() {
-        val dm = service.resources.displayMetrics
-        val x = dm.widthPixels * 0.5f
-        val startY = dm.heightPixels * 0.74f
-        val endY = dm.heightPixels * 0.28f
+        val x = screenWidth() * 0.5f
+        val startY = screenHeight() * 0.74f
+        val endY = screenHeight() * 0.28f
         val path = Path().apply {
             moveTo(x, startY)
             lineTo(x, endY)
@@ -761,6 +939,8 @@ class DouyinAutoSyncEngine(
         private const val MAX_SESSION_MS = 65_000L
         private const val MAX_ORDERS_PER_RUN = 15
         private const val MAX_SCROLL_PAGES = 4
+
+        private val LEADING_BADGE_REGEX = Regex("^[0-9+\\s]+")
 
         private val WAYBILL_HINT_REGEX = Regex(
             "(?:SF|YT|JT|JD(?:VA|VB|VC|V|00)?|DPK)\\d{9,15}|\\b(?:7[5-9]|43|46|31|55|98)\\d{10,14}\\b",
