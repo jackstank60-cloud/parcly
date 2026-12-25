@@ -1,6 +1,7 @@
 package com.example.pickup_app
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -32,6 +33,14 @@ class DouyinAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        // 运行时再兜底合并一次关键标志位，确保可穿透 ByteDance Lynx 视图子树
+        serviceInfo?.let { info ->
+            info.flags = info.flags or
+                AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+            serviceInfo = info
+        }
         floatingBall = DouyinFloatingBall(this) { performCapture(manual = true) }
         autoSyncEngine = DouyinAutoSyncEngine(this)
     }
@@ -167,6 +176,7 @@ class DouyinAccessibilityService : AccessibilityService() {
 
     private fun collectVisibleTexts(): List<String> {
         val root = rootInActiveWindow ?: return emptyList()
+        runCatching { root.refresh() }
         val lines = ArrayList<String>(64)
         val seen = HashSet<String>(64)
 

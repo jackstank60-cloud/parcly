@@ -24,10 +24,10 @@ import android.widget.Toast
  * - 抖音主 App / 极速版（com.ss.android.ugc.aweme / .lite）：点底栏「我 / 商城」→「我的订单 → 待收货」→ 逐单「查看物流」。
  *
  * 关键兼容性设计：
- * 1. 使用真实物理屏幕宽高（maximumWindowMetrics / getRealMetrics），避免底栏「我」坐标因系统栏差值被误拦截；
- * 2. 遍历多窗口选取抖音主应用窗口（避免悬浮条/状态栏抢占 rootInActiveWindow）；
- * 3. 兼容字节系 TalkBack 与角标格式（如「我，按钮」「2\n待收货」「待收货 2」「查看物流，按钮」）；
- * 4. 底栏切换优先手势坐标点击，若页面未变化自动穿透重试；
+ * 1. 启用 flagIncludeNotImportantViews 并主动调用 root.refresh()，解锁 Lynx 个人页/订单页隐藏子树；
+ * 2. 聚合所有匹配抖音包名的 TYPE_APPLICATION 窗口根节点，避免多窗口覆盖导致漏读；
+ * 3. 同时读取 text、contentDescription 与 API 30+ stateDescription；
+ * 4. 使用真实物理屏幕宽高（maximumWindowMetrics / getRealMetrics），避免底栏坐标被系统栏差值截断；
  * 5. 严格正向点击白名单，绝不触碰付款/确认收货/删除/取消/购买等任何交易按钮。
  */
 class DouyinAutoSyncEngine(
@@ -74,6 +74,7 @@ class DouyinAutoSyncEngine(
     private var logisticsSettleSeen: Boolean = false
     private var pendingGoodsHint: String = ""
     private var lastLineCount: Int = 0
+    private var lastMatchedUiHints: List<String> = emptyList()
 
     private val visitedCardSignatures = linkedSetOf<String>()
     private val traceSteps = mutableListOf<String>()
@@ -135,6 +136,7 @@ class DouyinAutoSyncEngine(
         logisticsSettleSeen = false
         pendingGoodsHint = ""
         lastLineCount = 0
+        lastMatchedUiHints = emptyList()
         visitedCardSignatures.clear()
         traceSteps.clear()
 
@@ -170,11 +172,8 @@ class DouyinAutoSyncEngine(
         phase = Phase.IDLE
         overlay.hide()
 
-        val traceHint = if (traceSteps.isNotEmpty()) {
-            "（步骤：${traceSteps.takeLast(5).joinToString("→")}，文本$lastLineCount）"
-        } else {
-            "（文本$lastLineCount）"
-        }
+        val seen = if (lastMatchedUiHints.isEmpty()) "无" else lastMatchedUiHints.take(4).joinToString(",")
+        val trace = traceSteps.takeLast(4).joinToString("→")
 
         val finalText = stageText ?: when (reason) {
             "completed" -> if (capturedCount > 0) {
@@ -186,7 +185,7 @@ class DouyinAutoSyncEngine(
             "timeout" -> if (capturedCount > 0) {
                 "同步超时结束，已读取 $capturedCount 个包裹"
             } else {
-                "未能自动进入抖音待收货页$traceHint"
+                "同步超时($trace|文$lastLineCount|见:$seen)"
             }
             else -> if (capturedCount > 0) {
                 "已停止同步，已保留 $capturedCount 个包裹"
@@ -230,14 +229,14 @@ class DouyinAutoSyncEngine(
             return
         }
 
-        val root = getActiveDouyinRoot()
-        val activePkg = root?.packageName?.toString().orEmpty()
+        val roots = getActiveDouyinRoots()
+        val activePkg = roots.firstOrNull()?.packageName?.toString().orEmpty()
 
         when (phase) {
             Phase.IDLE -> return
 
             Phase.LAUNCHING -> {
-                if (root != null && activePkg in DouyinCaptureQueue.DOUYIN_PACKAGES) {
+                if (roots.isNotEmpty() && activePkg in DouyinCaptureQueue.DOUYIN_PACKAGES) {
                     targetPackage = activePkg
                     transitionTo(Phase.NAV_TO_ORDERS, "已打开抖音，正在点「我」…")
                     return
@@ -248,48 +247,50 @@ class DouyinAutoSyncEngine(
             }
 
             Phase.NAV_TO_ORDERS -> {
-                if (root == null || activePkg !in DouyinCaptureQueue.DOUYIN_PACKAGES) {
+                if (roots.isEmpty()) {
                     if (now - phaseEnteredAtMs > 8_000L) {
                         launchPackage(targetPackage)
                         phaseEnteredAtMs = now
                     }
                     return
                 }
-                handleNavToOrders(root, now)
+                handleNavToOrders(roots, now)
             }
 
             Phase.SCAN_ORDER_LIST -> {
-                if (root == null || activePkg !in DouyinCaptureQueue.DOUYIN_PACKAGES) {
+                if (roots.isEmpty()) {
                     if (now - phaseEnteredAtMs > 5_000L) {
                         stop(reason = "completed", returnToParcly = true)
                     }
                     return
                 }
-                handleScanOrderList(root, now)
+                handleScanOrderList(roots, now)
             }
 
             Phase.WAIT_LOGISTICS -> {
-                if (root == null || activePkg !in DouyinCaptureQueue.DOUYIN_PACKAGES) return
-                handleWaitLogistics(root, now)
+                if (roots.isEmpty()) return
+                handleWaitLogistics(roots, now)
             }
 
             Phase.RETURNING_TO_LIST -> {
-                if (root == null || activePkg !in DouyinCaptureQueue.DOUYIN_PACKAGES) return
-                handleReturningToList(root, now)
+                if (roots.isEmpty()) return
+                handleReturningToList(roots, now)
             }
         }
     }
 
-    private fun handleNavToOrders(root: AccessibilityNodeInfo, now: Long) {
-        val lines = collectLines(root)
+    private fun handleNavToOrders(roots: List<AccessibilityNodeInfo>, now: Long) {
+        val lines = collectLines(roots)
         lastLineCount = lines.size
         val joined = lines.joinToString("\n")
+        lastMatchedUiHints = DIAG_UI_KEYWORDS.filter { joined.contains(it) }
+
         val screenHash = joined.hashCode()
         val sameAsLastScreen = (screenHash == lastNavScreenHash)
         lastNavScreenHash = screenHash
         forceGestureNextTap = sameAsLastScreen
 
-        val hasBottomNav = hasBottomNavShell(root)
+        val hasBottomNav = hasBottomNavShell(roots)
         val isMallApp = targetPackage == "com.ss.android.ugc.livelite" ||
             (joined.contains("购物车") && joined.contains("发现"))
         val onProfilePage = joined.contains("我的订单") ||
@@ -312,12 +313,12 @@ class DouyinAutoSyncEngine(
         if (!hasBottomNav && !onProfilePage && looksLikeOrderListPage(lines, joined)) {
             if (!tappedPendingTab) {
                 val pendingTab = findBestClickableText(
-                    root,
+                    roots,
                     labels = listOf("待收货", "待收货/使用"),
                     maxBottomY = (realScreenHeight() * 0.36f).toInt(),
                     requireVisibleFlag = false
                 ) ?: findBestClickableText(
-                    root,
+                    roots,
                     labels = listOf("待收货", "待收货/使用"),
                     requireVisibleFlag = false
                 )
@@ -336,7 +337,7 @@ class DouyinAutoSyncEngine(
 
         // 2) 关闭开屏广告/升级弹窗（仅在非订单页）
         val popupClose = findBestClickableText(
-            root,
+            roots,
             listOf("跳过", "跳过广告", "以后再说", "暂不更新", "暂不", "我知道了"),
             requireVisibleFlag = true
         )
@@ -348,7 +349,7 @@ class DouyinAutoSyncEngine(
 
         // 3) 已经在「我 / 我的」个人页：直接查找并手势点击「待收货」或「我的订单 / 全部订单 / 订单」
         val directPendingOnProfile = findBestClickableText(
-            root,
+            roots,
             labels = listOf("待收货", "待收货/使用", "待取件"),
             minTopY = (realScreenHeight() * 0.08f).toInt(),
             maxBottomY = (realScreenHeight() * 0.84f).toInt(),
@@ -364,7 +365,7 @@ class DouyinAutoSyncEngine(
         }
 
         val myOrders = findBestClickableText(
-            root,
+            roots,
             labels = listOf("我的订单", "全部订单", "查看全部订单", "查看全部", "商城订单"),
             minTopY = (realScreenHeight() * 0.08f).toInt(),
             maxBottomY = (realScreenHeight() * 0.84f).toInt(),
@@ -380,7 +381,7 @@ class DouyinAutoSyncEngine(
 
         if (onProfilePage || tappedProfileOnce) {
             val shortOrder = findBestClickableText(
-                root,
+                roots,
                 labels = listOf("订单"),
                 minTopY = (realScreenHeight() * 0.12f).toInt(),
                 maxBottomY = (realScreenHeight() * 0.78f).toInt(),
@@ -405,7 +406,7 @@ class DouyinAutoSyncEngine(
                     joined.contains("搜索")
                 )
             if (onMallHome) {
-                val profileTab = findBottomTab(root, listOf("我", "我的"))
+                val profileTab = findBottomTab(roots, listOf("我", "我的"))
                 if (profileTab != null) {
                     tappedProfileOnce = true
                     navAttemptCount++
@@ -414,7 +415,7 @@ class DouyinAutoSyncEngine(
                     dispatchTap(profileTab.bounds.exactCenterX(), profileTab.bounds.exactCenterY())
                     return
                 }
-                val refTab = findBottomTab(root, listOf("购物车", "消息", "发现"))
+                val refTab = findBottomTab(roots, listOf("购物车", "消息", "发现"))
                 if (hasBottomNav || refTab != null || joined.contains("抖音商城") || joined.contains("领券中心")) {
                     tappedProfileOnce = true
                     navAttemptCount++
@@ -426,9 +427,8 @@ class DouyinAutoSyncEngine(
                 }
             }
         } else {
-            // 抖音主 App：先点底栏右下角「我」，再找「我的订单 / 抖音商城」
             if (!onProfilePage && !tappedProfileOnce) {
-                val profileTab = findBottomTab(root, listOf("我", "我的"))
+                val profileTab = findBottomTab(roots, listOf("我", "我的"))
                 if (profileTab != null) {
                     tappedProfileOnce = true
                     navAttemptCount++
@@ -440,7 +440,7 @@ class DouyinAutoSyncEngine(
             }
             if (!onProfilePage && !tappedMallOnce) {
                 val mallTab = findBestClickableText(
-                    root,
+                    roots,
                     labels = listOf("商城", "抖音商城"),
                     minTopY = (realScreenHeight() * 0.12f).toInt(),
                     requireVisibleFlag = false
@@ -456,9 +456,9 @@ class DouyinAutoSyncEngine(
             }
         }
 
-        // 5) 侧边栏菜单（三条杠）仅在抖音主 App 尝试一次；抖音商城独立版订单直接在「我」页面内，严禁点右上角抽屉！
+        // 5) 侧边栏菜单（三条杠）仅在抖音主 App 尝试一次；抖音商城独立版严禁点右上角抽屉
         if (!isMallApp && !tappedMenuOnce && navAttemptCount < 8) {
-            val menuNode = findNodeByContentDesc(root, listOf("更多", "菜单", "侧边栏", "功能菜单"))
+            val menuNode = findNodeByContentDesc(roots, listOf("更多", "菜单", "侧边栏", "功能菜单"))
             if (menuNode != null) {
                 tappedMenuOnce = true
                 navAttemptCount++
@@ -469,13 +469,30 @@ class DouyinAutoSyncEngine(
             }
         }
 
-        // 6) 若在「我」主页仍未读到「待收货 / 我的订单」，等待渲染或温和重试；带底栏时绝不乱按返回键
+        // 6) 点完「我」后绝不乱按返回键退出「我」页，耐心等待 Lynx 节点挂载或刷新
         stuckTicks++
-        if (onProfilePage && stuckTicks >= 2 && navAttemptCount < 10) {
-            stuckTicks = 0
-            navAttemptCount++
-            updateStage("正在查找「我的订单 / 待收货」…")
-        } else if (!hasBottomNav && stuckTicks >= 3 && navAttemptCount < 10) {
+        if (tappedProfileOnce && !onProfilePage && !hasBottomNav && lastLineCount == 0) {
+            if (now - phaseEnteredAtMs > 24_000L) {
+                stop(reason = "timeout", returnToParcly = true)
+            } else {
+                updateStage("正在读取「我」页面节点…")
+            }
+            return
+        }
+
+        if ((onProfilePage || tappedProfileOnce) && !tappedPendingTab) {
+            if (stuckTicks >= 2 && navAttemptCount < 10) {
+                stuckTicks = 0
+                navAttemptCount++
+                updateStage("正在查找「我的订单 / 待收货」…")
+            }
+            if (now - phaseEnteredAtMs > 24_000L) {
+                stop(reason = "timeout", returnToParcly = true)
+            }
+            return
+        }
+
+        if (!hasBottomNav && !onProfilePage && !tappedProfileOnce && stuckTicks >= 3 && navAttemptCount < 10) {
             stuckTicks = 0
             navAttemptCount++
             recordTrace("返回")
@@ -485,22 +502,23 @@ class DouyinAutoSyncEngine(
         }
     }
 
-    private fun handleScanOrderList(root: AccessibilityNodeInfo, now: Long) {
+    private fun handleScanOrderList(roots: List<AccessibilityNodeInfo>, now: Long) {
         if (capturedCount >= MAX_ORDERS_PER_RUN) {
             stop(reason = "completed", returnToParcly = true)
             return
         }
 
-        val lines = collectLines(root)
+        val lines = collectLines(roots)
+        lastLineCount = lines.size
         val joined = lines.joinToString("\n")
-        val hasBottomNav = hasBottomNavShell(root)
+        lastMatchedUiHints = DIAG_UI_KEYWORDS.filter { joined.contains(it) }
+        val hasBottomNav = hasBottomNavShell(roots)
 
         if (!hasBottomNav && looksLikeLogisticsDetailPage(joined)) {
             transitionTo(Phase.WAIT_LOGISTICS, "正在读取物流详情…")
             return
         }
 
-        // 若仍停留在带底栏的「我」主页，退回 NAV_TO_ORDERS 继续点进待收货
         if (hasBottomNav || (!looksLikeOrderListPage(lines, joined) && !tappedMoreWaitingPopup)) {
             transitionTo(Phase.NAV_TO_ORDERS, "正在进入待收货列表…")
             return
@@ -514,13 +532,14 @@ class DouyinAutoSyncEngine(
             return
         }
 
-        val textBoxes = collectTextWithBounds(root)
+        val textBoxes = collectTextWithBounds(roots)
 
         // 1) 优先查找当前屏幕所有「查看物流 / 物流详情」按钮
         val logisticsButtons = findAllNodesByLabel(
-            root,
+            roots,
             labels = listOf("查看物流", "物流详情", "物流信息", "查看进度"),
-            minTopY = (realScreenHeight() * 0.12f).toInt()
+            minTopY = (realScreenHeight() * 0.12f).toInt(),
+            requireVisibleFlag = false
         )
         tappedMoreWaitingPopup = false
 
@@ -542,9 +561,10 @@ class DouyinAutoSyncEngine(
 
         // 2) 部分抖音版本把「查看物流」折叠在订单卡片左下角的「更多」弹窗中
         val moreButtons = findAllNodesByLabel(
-            root,
+            roots,
             labels = listOf("更多"),
-            minTopY = (realScreenHeight() * 0.16f).toInt()
+            minTopY = (realScreenHeight() * 0.16f).toInt(),
+            requireVisibleFlag = false
         )
         for (moreBtn in moreButtons) {
             val goodsHint = inferNearbyGoodsTitle(moreBtn.bounds, textBoxes)
@@ -560,8 +580,8 @@ class DouyinAutoSyncEngine(
             return
         }
 
-        // 3) 兼容无「查看物流」按钮但卡片内展示物流摘要条（如「运输中」「派送中」「待取件」「已到达」）的布局
-        val logisticsPreviewNodes = findLogisticsPreviewNodes(root)
+        // 3) 兼容无「查看物流」按钮但卡片内展示物流摘要条的布局
+        val logisticsPreviewNodes = findLogisticsPreviewNodes(roots)
         for (preview in logisticsPreviewNodes) {
             val goodsHint = inferNearbyGoodsTitle(preview.bounds, textBoxes)
             val sig = "ROW|" + buildCardSignature(goodsHint, preview.bounds)
@@ -597,8 +617,9 @@ class DouyinAutoSyncEngine(
         phaseEnteredAtMs = now
     }
 
-    private fun handleWaitLogistics(root: AccessibilityNodeInfo, now: Long) {
-        val lines = collectLines(root)
+    private fun handleWaitLogistics(roots: List<AccessibilityNodeInfo>, now: Long) {
+        val lines = collectLines(roots)
+        lastLineCount = lines.size
         val joined = lines.joinToString("\n")
 
         if (looksLikeLogisticsDetailPage(joined)) {
@@ -621,11 +642,11 @@ class DouyinAutoSyncEngine(
         }
     }
 
-    private fun handleReturningToList(root: AccessibilityNodeInfo, now: Long) {
-        val lines = collectLines(root)
+    private fun handleReturningToList(roots: List<AccessibilityNodeInfo>, now: Long) {
+        val lines = collectLines(roots)
         val joined = lines.joinToString("\n")
 
-        if (!hasBottomNavShell(root) && looksLikeOrderListPage(lines, joined)) {
+        if (!hasBottomNavShell(roots) && looksLikeOrderListPage(lines, joined)) {
             transitionTo(Phase.SCAN_ORDER_LIST, "已抓取 $capturedCount 个，继续扫描…")
             return
         }
@@ -680,21 +701,29 @@ class DouyinAutoSyncEngine(
         DouyinCaptureQueue.notifyAutoSyncState(currentStateMap())
     }
 
-    /** 多窗口安全获取抖音主应用根节点，避免系统栏/悬浮条抢占 rootInActiveWindow */
-    private fun getActiveDouyinRoot(): AccessibilityNodeInfo? {
+    /** 聚合所有属于抖音的应用窗口根节点并强制 refresh()，解决多窗口/Lynx 节点滞后或丢失问题 */
+    private fun getActiveDouyinRoots(): List<AccessibilityNodeInfo> {
+        val result = mutableListOf<AccessibilityNodeInfo>()
+        val seenWindowIds = HashSet<Int>()
+
         val active = service.rootInActiveWindow
         if (active != null && active.packageName?.toString().orEmpty() in DouyinCaptureQueue.DOUYIN_PACKAGES) {
-            return active
+            runCatching { active.refresh() }
+            result.add(active)
+            seenWindowIds.add(active.windowId)
         }
-        val windows = runCatching { service.windows }.getOrNull() ?: return active
+
+        val windows = runCatching { service.windows }.getOrNull() ?: return result
         for (w in windows) {
             if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
             val root = w.root ?: continue
-            if (root.packageName?.toString().orEmpty() in DouyinCaptureQueue.DOUYIN_PACKAGES) {
-                return root
+            val pkg = root.packageName?.toString().orEmpty()
+            if (pkg in DouyinCaptureQueue.DOUYIN_PACKAGES && seenWindowIds.add(root.windowId)) {
+                runCatching { root.refresh() }
+                result.add(root)
             }
         }
-        return active
+        return result
     }
 
     private fun resolveInstalledDouyinPackage(): String? {
@@ -742,7 +771,6 @@ class DouyinAutoSyncEngine(
         }
     }
 
-    /** 真实物理屏幕宽（包含状态栏/导航栏，与 getBoundsInScreen 坐标系一致） */
     private fun realScreenWidth(): Int {
         val wm = service.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         if (wm != null) {
@@ -759,7 +787,6 @@ class DouyinAutoSyncEngine(
         return service.resources.displayMetrics.widthPixels.coerceAtLeast(1)
     }
 
-    /** 真实物理屏幕高（包含状态栏/导航栏，防止底栏「我」坐标被误判越界拦截） */
     private fun realScreenHeight(): Int {
         val wm = service.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         if (wm != null) {
@@ -776,17 +803,28 @@ class DouyinAutoSyncEngine(
         return service.resources.displayMetrics.heightPixels.coerceAtLeast(1)
     }
 
-    /** 检测底部主导航栏（发现/消息/购物车/我/首页/朋友/商城），用于把主框架页和订单列表页明确区分开 */
-    private fun hasBottomNavShell(root: AccessibilityNodeInfo): Boolean {
+    /** 统一提取节点的 text、contentDescription 与 API 30+ stateDescription */
+    private fun nodeLabels(node: AccessibilityNodeInfo): List<String> {
+        val out = ArrayList<String>(3)
+        node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let(out::add)
+        node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let(out::add)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            node.stateDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let(out::add)
+        }
+        return out
+    }
+
+    private fun hasBottomNavShell(roots: List<AccessibilityNodeInfo>): Boolean {
         val bottomThreshold = (realScreenHeight() * 0.78f).toInt()
         val navKeywords = listOf("发现", "消息", "购物车", "我", "我的", "首页", "朋友", "商城")
         val hits = HashSet<String>()
 
         fun dfs(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 64 || hits.size >= 2) return
-            val t = node.text?.toString()?.trim().orEmpty()
-            val d = node.contentDescription?.toString()?.trim().orEmpty()
-            val matched = navKeywords.firstOrNull { kw -> matchesLabel(t, kw) || matchesLabel(d, kw) }
+            val labels = nodeLabels(node)
+            val matched = if (labels.isEmpty()) null else {
+                navKeywords.firstOrNull { kw -> labels.any { matchesLabel(it, kw) } }
+            }
             if (matched != null) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
@@ -798,7 +836,10 @@ class DouyinAutoSyncEngine(
                 dfs(node.getChild(i), depth + 1)
             }
         }
-        dfs(root, 0)
+        for (root in roots) {
+            dfs(root, 0)
+            if (hits.size >= 2) break
+        }
         return hits.size >= 2
     }
 
@@ -822,12 +863,6 @@ class DouyinAutoSyncEngine(
         return hits >= 2 || (hits >= 1 && (joined.contains("复制") || joined.contains("快递") || joined.contains("速递") || joined.contains("驿站")))
     }
 
-    /**
-     * 兼容字节系无障碍标签格式：
-     * - 精确匹配：「我」「待收货」「查看物流」
-     * - 前置/后置角标与 TalkBack 后缀：「2\n待收货」「我，按钮」「我，未选中」「待收货 2」「待收货(1)」「查看物流，按钮」
-     * - 合并描述容器（长度 >= 3 的语义词）：「我的订单 全部 >」「待收货 2件」
-     */
     private fun matchesLabel(candidate: String, target: String): Boolean {
         val s = candidate.trim().replaceFirst(LEADING_BADGE_REGEX, "")
         if (s.isEmpty()) return false
@@ -856,26 +891,28 @@ class DouyinAutoSyncEngine(
             next.isDigit()
     }
 
-    private fun collectLines(root: AccessibilityNodeInfo): List<String> {
+    private fun collectLines(roots: List<AccessibilityNodeInfo>): List<String> {
         val out = LinkedHashSet<String>()
         fun dfs(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 64 || out.size >= 400) return
-            node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 220 }?.let(out::add)
-            node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() && it.length <= 220 }?.let(out::add)
+            for (l in nodeLabels(node)) {
+                if (l.length <= 220) out.add(l)
+            }
             for (i in 0 until node.childCount) {
                 dfs(node.getChild(i), depth + 1)
             }
         }
-        dfs(root, 0)
+        for (root in roots) {
+            dfs(root, 0)
+        }
         return out.toList()
     }
 
-    private fun collectTextWithBounds(root: AccessibilityNodeInfo): List<Pair<String, Rect>> {
+    private fun collectTextWithBounds(roots: List<AccessibilityNodeInfo>): List<Pair<String, Rect>> {
         val out = mutableListOf<Pair<String, Rect>>()
         fun dfs(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 64 || out.size >= 400) return
-            val label = node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
-                ?: node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+            val label = nodeLabels(node).firstOrNull()
             if (label != null && label.length in 4..90) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
@@ -887,7 +924,9 @@ class DouyinAutoSyncEngine(
                 dfs(node.getChild(i), depth + 1)
             }
         }
-        dfs(root, 0)
+        for (root in roots) {
+            dfs(root, 0)
+        }
         return out
     }
 
@@ -920,14 +959,13 @@ class DouyinAutoSyncEngine(
         return "P|$scrollCount|${bounds.top / 90}"
     }
 
-    /** 专用于查找屏幕底栏 tab（如底栏右下角的「我」），放宽 isVisibleToUser 以兼容自定义 TabLayout */
     private fun findBottomTab(
-        root: AccessibilityNodeInfo,
+        roots: List<AccessibilityNodeInfo>,
         labels: List<String>
     ): ClickableCandidate? {
         val minTopY = (realScreenHeight() * 0.78f).toInt()
         val matches = findAllNodesByLabel(
-            root,
+            roots,
             labels = labels,
             minTopY = minTopY,
             requireVisibleFlag = false
@@ -937,14 +975,14 @@ class DouyinAutoSyncEngine(
     }
 
     private fun findBestClickableText(
-        root: AccessibilityNodeInfo,
+        roots: List<AccessibilityNodeInfo>,
         labels: List<String>,
         minTopY: Int = 0,
         maxBottomY: Int = Int.MAX_VALUE,
         requireVisibleFlag: Boolean = false
     ): ClickableCandidate? {
         val matches = findAllNodesByLabel(
-            root,
+            roots,
             labels = labels,
             minTopY = minTopY,
             maxBottomY = maxBottomY,
@@ -958,7 +996,7 @@ class DouyinAutoSyncEngine(
     }
 
     private fun findAllNodesByLabel(
-        root: AccessibilityNodeInfo,
+        roots: List<AccessibilityNodeInfo>,
         labels: List<String>,
         minTopY: Int = 0,
         maxBottomY: Int = Int.MAX_VALUE,
@@ -969,9 +1007,10 @@ class DouyinAutoSyncEngine(
         val maxH = realScreenHeight()
         fun dfs(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 64) return
-            val t = node.text?.toString()?.trim().orEmpty()
-            val d = node.contentDescription?.toString()?.trim().orEmpty()
-            val hit = labels.firstOrNull { label -> matchesLabel(t, label) || matchesLabel(d, label) }
+            val texts = nodeLabels(node)
+            val hit = if (texts.isEmpty()) null else {
+                labels.firstOrNull { label -> texts.any { matchesLabel(it, label) } }
+            }
             if (hit != null && (!requireVisibleFlag || node.isVisibleToUser)) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
@@ -990,11 +1029,13 @@ class DouyinAutoSyncEngine(
                 dfs(node.getChild(i), depth + 1)
             }
         }
-        dfs(root, 0)
+        for (root in roots) {
+            dfs(root, 0)
+        }
         return out.sortedBy { it.bounds.top }
     }
 
-    private fun findLogisticsPreviewNodes(root: AccessibilityNodeInfo): List<ClickableCandidate> {
+    private fun findLogisticsPreviewNodes(roots: List<AccessibilityNodeInfo>): List<ClickableCandidate> {
         val minY = (realScreenHeight() * 0.16f).toInt()
         val maxY = (realScreenHeight() * 0.86f).toInt()
         val keywords = listOf("运输中", "派送中", "正在派件", "待取件", "已到达", "已揽收", "已发出")
@@ -1002,8 +1043,8 @@ class DouyinAutoSyncEngine(
 
         fun dfs(node: AccessibilityNodeInfo?, depth: Int) {
             if (node == null || depth > 64) return
-            val label = node.text?.toString()?.trim().orEmpty()
-            if (label.length in 6..80 && keywords.any { label.contains(it) } && node.isVisibleToUser) {
+            val label = nodeLabels(node).firstOrNull().orEmpty()
+            if (label.length in 6..80 && keywords.any { label.contains(it) }) {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
                 if (rect.top in minY..maxY && rect.width() > 120 && rect.height() > 16) {
@@ -1014,12 +1055,14 @@ class DouyinAutoSyncEngine(
                 dfs(node.getChild(i), depth + 1)
             }
         }
-        dfs(root, 0)
+        for (root in roots) {
+            dfs(root, 0)
+        }
         return out.sortedBy { it.bounds.top }
     }
 
     private fun findNodeByContentDesc(
-        root: AccessibilityNodeInfo,
+        roots: List<AccessibilityNodeInfo>,
         keywords: List<String>
     ): ClickableCandidate? {
         var found: ClickableCandidate? = null
@@ -1038,7 +1081,10 @@ class DouyinAutoSyncEngine(
                 dfs(node.getChild(i), depth + 1)
             }
         }
-        dfs(root, 0)
+        for (root in roots) {
+            dfs(root, 0)
+            if (found != null) break
+        }
         return found
     }
 
@@ -1097,6 +1143,19 @@ class DouyinAutoSyncEngine(
         private const val MAX_SESSION_MS = 65_000L
         private const val MAX_ORDERS_PER_RUN = 15
         private const val MAX_SCROLL_PAGES = 4
+
+        private val DIAG_UI_KEYWORDS = listOf(
+            "我",
+            "发现",
+            "购物车",
+            "我的订单",
+            "全部订单",
+            "待付款",
+            "待发货",
+            "待收货",
+            "查看物流",
+            "物流详情"
+        )
 
         private val LEADING_BADGE_REGEX = Regex("^[0-9+\\s]+")
 
