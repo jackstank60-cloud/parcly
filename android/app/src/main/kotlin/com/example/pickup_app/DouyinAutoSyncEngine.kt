@@ -90,6 +90,8 @@ class DouyinAutoSyncEngine(
     private var lastOcrErrorCode: Int = 0
 
     private val visitedCardSignatures = linkedSetOf<String>()
+    private val visitedCenterYsOnPage = mutableListOf<Int>()
+    private val capturedWaybills = HashSet<String>()
     private val traceSteps = mutableListOf<String>()
 
     private val tickRunnable = object : Runnable {
@@ -156,6 +158,8 @@ class DouyinAutoSyncEngine(
         lastActionAtMs = 0L
         lastOcrErrorCode = 0
         visitedCardSignatures.clear()
+        visitedCenterYsOnPage.clear()
+        capturedWaybills.clear()
         traceSteps.clear()
 
         phase = Phase.LAUNCHING
@@ -627,9 +631,10 @@ class DouyinAutoSyncEngine(
         for (btn in logisticsButtons) {
             val goodsHint = inferNearbyGoodsTitle(btn.bounds, textBoxes)
             val sig = buildCardSignature(goodsHint, btn.bounds)
-            if (sig in visitedCardSignatures) continue
+            val cy = btn.bounds.centerY()
+            if (isCardAlreadyVisited(sig, goodsHint, cy)) continue
 
-            visitedCardSignatures.add(sig)
+            markCardVisited(sig, goodsHint, cy)
             pendingGoodsHint = goodsHint
             logisticsSettleSeen = false
             forceGestureNextTap = false
@@ -640,55 +645,63 @@ class DouyinAutoSyncEngine(
             return
         }
 
-        // 2) 部分抖音版本把「查看物流」折叠在订单卡片的「更多」弹窗中
-        val a11yMore = findAllNodesByLabel(
-            roots,
-            labels = listOf("更多"),
-            minTopY = (realScreenHeight() * 0.16f).toInt(),
-            requireVisibleFlag = false
-        ).map { ActionTarget(it.label, it.bounds, it.node) }
-        val ocrMore = if (ocr != null) {
-            DouyinOcrHelper.findAllTargets(
-                ocr,
+        // 仅当当前屏没有显式的「查看物流」按钮时，才尝试「更多」菜单或物流摘要条，
+        // 避免同一张卡片点完「查看物流」返回后又把「更多 / 物流摘要条」再点一遍！
+        if (logisticsButtons.isEmpty()) {
+            val a11yMore = findAllNodesByLabel(
+                roots,
                 labels = listOf("更多"),
-                minTopY = (realScreenHeight() * 0.16f).toInt()
-            ).map { ActionTarget(it.first, it.second, null) }
-        } else {
-            emptyList()
-        }
+                minTopY = (realScreenHeight() * 0.16f).toInt(),
+                requireVisibleFlag = false
+            ).map { ActionTarget(it.label, it.bounds, it.node) }
+            val ocrMore = if (ocr != null) {
+                DouyinOcrHelper.findAllTargets(
+                    ocr,
+                    labels = listOf("更多"),
+                    minTopY = (realScreenHeight() * 0.16f).toInt()
+                ).map { ActionTarget(it.first, it.second, null) }
+            } else {
+                emptyList()
+            }
 
-        for (moreBtn in mergeTargets(a11yMore, ocrMore)) {
-            val goodsHint = inferNearbyGoodsTitle(moreBtn.bounds, textBoxes)
-            val sig = "MORE|" + buildCardSignature(goodsHint, moreBtn.bounds)
-            if (sig in visitedCardSignatures) continue
+            var tappedMore = false
+            for (moreBtn in mergeTargets(a11yMore, ocrMore)) {
+                val goodsHint = inferNearbyGoodsTitle(moreBtn.bounds, textBoxes)
+                val sig = buildCardSignature(goodsHint, moreBtn.bounds)
+                val cy = moreBtn.bounds.centerY()
+                if (isCardAlreadyVisited(sig, goodsHint, cy)) continue
 
-            visitedCardSignatures.add(sig)
-            pendingGoodsHint = goodsHint
-            tappedMoreWaitingPopup = true
-            forceGestureNextTap = false
-            recordTrace("点更多")
-            performActionTarget(moreBtn, preferGesture = true)
-            return
-        }
+                markCardVisited(sig, goodsHint, cy)
+                pendingGoodsHint = goodsHint
+                tappedMoreWaitingPopup = true
+                tappedMore = true
+                forceGestureNextTap = false
+                recordTrace("点更多")
+                performActionTarget(moreBtn, preferGesture = true)
+                return
+            }
 
-        // 3) 兼容无「查看物流」按钮但卡片内展示物流摘要条（如「待取件」「运输中」「派送中」）的布局
-        val previewTargets = mergeTargets(
-            findLogisticsPreviewNodes(roots).map { ActionTarget(it.label, it.bounds, it.node) },
-            findLogisticsPreviewTargetsInOcr(ocr)
-        )
-        for (preview in previewTargets) {
-            val goodsHint = inferNearbyGoodsTitle(preview.bounds, textBoxes)
-            val sig = "ROW|" + buildCardSignature(goodsHint, preview.bounds)
-            if (sig in visitedCardSignatures) continue
+            if (!tappedMore) {
+                val previewTargets = mergeTargets(
+                    findLogisticsPreviewNodes(roots).map { ActionTarget(it.label, it.bounds, it.node) },
+                    findLogisticsPreviewTargetsInOcr(ocr)
+                )
+                for (preview in previewTargets) {
+                    val goodsHint = inferNearbyGoodsTitle(preview.bounds, textBoxes)
+                    val sig = buildCardSignature(goodsHint, preview.bounds)
+                    val cy = preview.bounds.centerY()
+                    if (isCardAlreadyVisited(sig, goodsHint, cy)) continue
 
-            visitedCardSignatures.add(sig)
-            pendingGoodsHint = goodsHint
-            logisticsSettleSeen = false
-            recordTrace("点物流条")
-            updateStage("正在点开第 ${capturedCount + 1} 个包裹轨迹…")
-            performActionTarget(preview, preferGesture = true)
-            transitionTo(Phase.WAIT_LOGISTICS, "正在打开物流详情…")
-            return
+                    markCardVisited(sig, goodsHint, cy)
+                    pendingGoodsHint = goodsHint
+                    logisticsSettleSeen = false
+                    recordTrace("点物流条")
+                    updateStage("正在点开第 ${capturedCount + 1} 个包裹轨迹…")
+                    performActionTarget(preview, preferGesture = true)
+                    transitionTo(Phase.WAIT_LOGISTICS, "正在打开物流详情…")
+                    return
+                }
+            }
         }
 
         // 4) 当前画面没找到任何可点按钮前，若还没跑过 OCR（API 30+），先识别一次再决定是否翻页
@@ -711,6 +724,7 @@ class DouyinAutoSyncEngine(
         // 6) 向下翻页扫描更多待收货包裹
         lastListFingerprint = fp
         scrollCount++
+        visitedCenterYsOnPage.clear()
         recordTrace("翻页$scrollCount")
         updateStage("正在向下翻页扫描（第 ${scrollCount + 1} 页）…")
         performSwipeUp()
@@ -787,6 +801,13 @@ class DouyinAutoSyncEngine(
             enriched.add(pendingGoodsHint)
         }
         enriched.addAll(lines)
+
+        // 本次同步会话内同一运单号只入队一次，杜绝重复触发
+        val wb = WAYBILL_HINT_REGEX.find(enriched.joinToString("\n"))?.value?.uppercase()
+        if (wb != null && !capturedWaybills.add(wb)) {
+            pendingGoodsHint = ""
+            return
+        }
 
         val enqueued = DouyinCaptureQueue.enqueue(
             context = service,
@@ -1164,7 +1185,8 @@ class DouyinAutoSyncEngine(
     }
 
     private fun inferNearbyGoodsTitle(btnBounds: Rect, textBoxes: List<Pair<String, Rect>>): String {
-        val topBound = (btnBounds.top - 520).coerceAtLeast(120)
+        val topOffset = (realScreenHeight() * 0.32f).toInt().coerceAtLeast(640)
+        val topBound = (btnBounds.top - topOffset).coerceAtLeast(120)
         val candidates = textBoxes.filter { (txt, rect) ->
             rect.bottom <= btnBounds.top &&
                 rect.top >= topBound &&
@@ -1189,7 +1211,19 @@ class DouyinAutoSyncEngine(
 
     private fun buildCardSignature(goodsHint: String, bounds: Rect): String {
         if (goodsHint.isNotBlank()) return "G|$goodsHint"
-        return "P|$scrollCount|${bounds.top / 90}"
+        return "P|$scrollCount|${bounds.centerY() / 220}"
+    }
+
+    private fun isCardAlreadyVisited(sig: String, goodsHint: String, centerY: Int): Boolean {
+        if (goodsHint.isNotBlank() && sig in visitedCardSignatures) return true
+        return visitedCenterYsOnPage.any { kotlin.math.abs(it - centerY) < 180 }
+    }
+
+    private fun markCardVisited(sig: String, goodsHint: String, centerY: Int) {
+        if (goodsHint.isNotBlank()) {
+            visitedCardSignatures.add(sig)
+        }
+        visitedCenterYsOnPage.add(centerY)
     }
 
     private fun findBottomTab(

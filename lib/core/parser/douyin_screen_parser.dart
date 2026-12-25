@@ -491,10 +491,24 @@ class DouyinScreenParser {
     return m?.group(1)?.trim() ?? '';
   }
 
+  static final RegExp _copyDividerReg = RegExp(r'([A-Za-z0-9])\s*[|｜丨Il]\s*复制');
+  static final RegExp _spuriousTrailingOneBeforeCopyReg = RegExp(
+    r'(?<![A-Za-z0-9])(SF\d{13}|YT\d{13}|JT\d{13}|JD[A-Z0-9]{13}|77\d{13}|(?:73|75|76|78)\d{12}|(?:43|46)\d{11}|(?:43|46)\d{13}|9[78]\d{11})1(?=\s*复制)',
+    caseSensitive: false,
+  );
+
+  /// 清理抖音物流页 OCR 把运单号右侧竖线「| 复制」误识为尾部 `1`/`I`/`l` 的噪音
+  static String sanitizeOcrCopyDivider(String text) {
+    return text
+        .replaceAllMapped(_copyDividerReg, (m) => '${m.group(1)} 复制')
+        .replaceAllMapped(_spuriousTrailingOneBeforeCopyReg, (m) => m.group(1)!);
+  }
+
   static ({String tracking, CourierType courier}) _extractTrackingAndCarrier(
-    String text, {
+    String rawText, {
     required bool allowBareUnknownCode,
   }) {
+    final text = sanitizeOcrCopyDivider(rawText);
     // 1. 强特征快递单号规则
     for (final entry in _carrierPatterns) {
       for (final match in entry.pattern.allMatches(text)) {

@@ -200,4 +200,90 @@ void main() {
     expect(emitted.single.status, PackageStatus.arrived);
     expect(connector.lastSyncSucceeded, isTrue);
   });
+
+  test('CN_<运单号> 与 DY_PICKUP_<取件码> 同码合并：保留运单号并升级为 DY_<运单号>', () {
+    final cn = Package(
+      id: 'CN_770000000000001',
+      trackingNumber: '770000000000001',
+      courier: CourierType.sto,
+      pickupCode: '3-2-1002',
+      stationName: '青柠花园东门菜鸟驿站',
+      goodsName: '快递包裹',
+      platform: 'cainiao',
+      urgency: UrgencyLevel.urgent,
+      status: PackageStatus.arrived,
+      addedAt: DateTime(2026, 12, 25, 10),
+    );
+    final dyPickup = Package(
+      id: 'DY_PICKUP_321002',
+      trackingNumber: '',
+      courier: CourierType.other,
+      pickupCode: '3-2-1002',
+      stationName: '青柠花园东门菜鸟驿站',
+      goodsName: '抖音商城包裹',
+      platform: 'douyin',
+      urgency: UrgencyLevel.urgent,
+      status: PackageStatus.arrived,
+      addedAt: DateTime(2026, 12, 25, 11),
+    );
+
+    final notifier = PackageListNotifier();
+    notifier.addPackage(cn);
+    notifier.addPackage(dyPickup);
+
+    expect(notifier.state.length, 1);
+    final merged = notifier.state.single;
+    expect(merged.id, 'DY_770000000000001');
+    expect(merged.trackingNumber, '770000000000001');
+    expect(merged.platform, 'douyin');
+    expect(merged.pickupCode, '3-2-1002');
+    expect(merged.status, PackageStatus.arrived);
+  });
+
+  test('OCR 尾字多出 1 的近似重复单号在 addPackage 与 Hive 重载时均自动合并', () async {
+    final canonical = Package(
+      id: 'DY_770000000000001',
+      trackingNumber: '770000000000001',
+      courier: CourierType.sto,
+      goodsName: '示例保温杯',
+      platform: 'douyin',
+      urgency: UrgencyLevel.normal,
+      status: PackageStatus.transit,
+      addedAt: DateTime(2026, 12, 25, 10),
+    );
+    final ocrDup = Package(
+      id: 'DY_7700000000000011',
+      trackingNumber: '7700000000000011',
+      courier: CourierType.sto,
+      pickupCode: '3-2-1002',
+      goodsName: '抖音商城包裹',
+      platform: 'douyin',
+      urgency: UrgencyLevel.urgent,
+      status: PackageStatus.arrived,
+      addedAt: DateTime(2026, 12, 25, 12),
+    );
+
+    // 1) addPackage 实时去重
+    final live = PackageListNotifier();
+    live.addPackage(canonical);
+    live.addPackage(ocrDup);
+    expect(live.state.length, 1);
+    expect(live.state.single.id, 'DY_770000000000001');
+    expect(live.state.single.trackingNumber, '770000000000001');
+    expect(live.state.single.pickupCode, '3-2-1002');
+    expect(live.state.single.goodsName, '示例保温杯');
+
+    // 2) 存量 Hive 脏数据冷启动自愈合并
+    final box = Hive.box<HivePackage>(kPackagesBox);
+    await box.clear();
+    await box.put(canonical.id, HivePackage.fromPackage(canonical));
+    await box.put(ocrDup.id, HivePackage.fromPackage(ocrDup));
+
+    final reloaded = PackageListNotifier();
+    expect(reloaded.state.length, 1);
+    expect(reloaded.state.single.id, 'DY_770000000000001');
+    expect(reloaded.state.single.trackingNumber, '770000000000001');
+    expect(reloaded.state.single.pickupCode, '3-2-1002');
+    expect(box.length, 1);
+  });
 }

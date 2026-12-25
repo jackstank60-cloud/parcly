@@ -123,5 +123,22 @@ void main() {
       expect(notice.stationName, contains('丰巢'));
       expect(notice.derivedStatus, PackageStatus.arrived);
     });
+
+    test('清理 OCR 竖线「| 复制」误识为单号末尾 1/I/l 的噪音', () {
+      final stoOcr = DouyinScreenParser.parseScreenLines(const [
+        '物流详情',
+        '申通快递 7700000000000011 复制',
+        '运单号',
+      ]);
+      expect(stoOcr.trackingNumber, '770000000000001');
+      expect(stoOcr.courier, CourierType.sto);
+
+      final jtOcr = DouyinScreenParser.parseScreenLines(const [
+        '物流详情',
+        '极兔速递 JT0000000000001I 复制',
+      ]);
+      expect(jtOcr.trackingNumber, 'JT0000000000001');
+      expect(jtOcr.courier, CourierType.jt);
+    });
   });
 }

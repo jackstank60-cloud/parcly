@@ -77,9 +77,73 @@ bool isDistinctTaobaoOrder(Package a, Package b) =>
     !isLegacyMaskedTaobaoId(a.id) &&
     !isLegacyMaskedTaobaoId(b.id);
 
+/// 常见快递承运商的标准单号长度校验（用于识别 OCR 尾部多出 `1`/`I`/`L` 竖线伪影）
+final List<RegExp> _canonicalWaybillPatterns = [
+  RegExp(r'^SF\d{12,13}$'),
+  RegExp(r'^YT\d{13}$'),
+  RegExp(r'^JT\d{13}$'),
+  RegExp(r'^JD[A-Z0-9]{13}$'),
+  RegExp(r'^77\d{13}$'),
+  RegExp(r'^(?:73|75|76|78)\d{12}$'),
+  RegExp(r'^(?:43|46)(?:\d{11}|\d{13})$'),
+  RegExp(r'^9[78]\d{11}$'),
+  RegExp(r'^DPK\d{12,13}$'),
+];
+
+final RegExp _ocrDividerSuffixReg = RegExp(r'^[1IL]$');
+
+bool isCanonicalWaybillLength(String tn) {
+  final u = tn.trim().toUpperCase();
+  if (u.isEmpty) return false;
+  return _canonicalWaybillPatterns.any((r) => r.hasMatch(u));
+}
+
+/// 判定两个未打码运单号是否为同一单号（含 OCR 把 `| 复制` 竖线误识为末尾 `1`/`I`/`L` 的情况）
+bool isNearDuplicateTrackingNumber(String a, String b) {
+  final ua = a.trim().toUpperCase();
+  final ub = b.trim().toUpperCase();
+  if (ua.isEmpty || ub.isEmpty) return false;
+  if (isMaskedTrackingNumber(ua) || isMaskedTrackingNumber(ub)) return false;
+  if (ua == ub) return true;
+  if (ua.length < 12 || ub.length < 12) return false;
+
+  if (ub.length == ua.length + 1 &&
+      ub.startsWith(ua) &&
+      _ocrDividerSuffixReg.hasMatch(ub.substring(ua.length)) &&
+      isCanonicalWaybillLength(ua)) {
+    return true;
+  }
+  if (ua.length == ub.length + 1 &&
+      ua.startsWith(ub) &&
+      _ocrDividerSuffixReg.hasMatch(ua.substring(ub.length)) &&
+      isCanonicalWaybillLength(ub)) {
+    return true;
+  }
+  return false;
+}
+
+/// 在两条运单号（含一方为空或 OCR 尾字重复）之间择优保留标准长度的规范运单号
+String selectCanonicalTrackingNumber(String a, String b) {
+  final ua = a.trim().toUpperCase();
+  final ub = b.trim().toUpperCase();
+  if (ua.isEmpty) return ub;
+  if (ub.isEmpty) return ua;
+  if (ua == ub) return ua;
+  if (isNearDuplicateTrackingNumber(ua, ub)) {
+    final aCanon = isCanonicalWaybillLength(ua);
+    final bCanon = isCanonicalWaybillLength(ub);
+    if (aCanon && !bCanon) return ua;
+    if (bCanon && !aCanon) return ub;
+    return ua.length <= ub.length ? ua : ub;
+  }
+  return keepFullTrackingNumber(a, b);
+}
+
 /// 合并后用哪个 ID：
 /// - 新来的是 `TB_<订单号>`，而本地是旧的 `TB_<打码运单号>` 或 `CN_<运单号>` 时换成新 ID；
-/// - 新来的是 `DY_<订单号或运单号>`，而本地是 `CN_<运单号>` 或 `DY_<运单号>`（新来的是真实订单号）时换成新 ID；
+/// - `CN_<运单号>` 与 `DY_<...>` 合并时优先升为 `DY_<订单号|运单号>`（绝不用 `DY_PICKUP_*` 覆盖已有运单号）；
+/// - 两个 `DY_*` 合并时，`DY_PICKUP_*` 永远让位给带订单号/运单号的 ID；
+/// - 两个近似重复的 OCR 运单号 `DY_<tn>` 合并时保留标准长度运单号对应的 ID；
 /// - 其余保留本地 ID。
 String resolveMergedPackageId(Package existing, Package incoming) {
   final inc = incoming.id;
@@ -90,18 +154,43 @@ String resolveMergedPackageId(Package existing, Package incoming) {
     }
     return existing.id;
   }
-  if (inc.startsWith('DY_')) {
-    if (existing.id.startsWith('CN_')) return inc;
-    final existingRest = existing.id.startsWith('DY_') ? existing.id.substring(3) : '';
+  if (existing.id.startsWith('TB_') && !isLegacyMaskedTaobaoId(existing.id) && inc.startsWith('CN_')) {
+    return existing.id;
+  }
+  if (inc.startsWith('DY_') && existing.id.startsWith('CN_')) {
+    if (inc.startsWith('DY_PICKUP_') && existing.trackingNumber.trim().isNotEmpty) {
+      return 'DY_${existing.trackingNumber.trim().toUpperCase()}';
+    }
+    return inc;
+  }
+  if (existing.id.startsWith('DY_') && inc.startsWith('CN_')) {
+    if (existing.id.startsWith('DY_PICKUP_') && incoming.trackingNumber.trim().isNotEmpty) {
+      return 'DY_${incoming.trackingNumber.trim().toUpperCase()}';
+    }
+    return existing.id;
+  }
+  if (existing.id.startsWith('DY_') && inc.startsWith('DY_')) {
+    final existingRest = existing.id.substring(3);
     final incomingRest = inc.substring(3);
-    final existingIsDerived = existing.id.startsWith('DY_') &&
-        (existingRest.startsWith('PICKUP_') ||
-            (existing.trackingNumber.trim().isNotEmpty &&
-                existingRest.toUpperCase() == existing.trackingNumber.trim().toUpperCase()));
-    final incomingIsDerived = incomingRest.startsWith('PICKUP_') ||
+    final existingIsPickup = existingRest.startsWith('PICKUP_');
+    final incomingIsPickup = incomingRest.startsWith('PICKUP_');
+    if (existingIsPickup && !incomingIsPickup) return inc;
+    if (!existingIsPickup && incomingIsPickup) return existing.id;
+
+    final existingIsDerived = existingIsPickup ||
+        (existing.trackingNumber.trim().isNotEmpty &&
+            existingRest.toUpperCase() == existing.trackingNumber.trim().toUpperCase());
+    final incomingIsDerived = incomingIsPickup ||
         (incoming.trackingNumber.trim().isNotEmpty &&
             incomingRest.toUpperCase() == incoming.trackingNumber.trim().toUpperCase());
     if (existingIsDerived && !incomingIsDerived) return inc;
+    if (!existingIsDerived && incomingIsDerived) return existing.id;
+
+    if (existingIsDerived &&
+        incomingIsDerived &&
+        isNearDuplicateTrackingNumber(existing.trackingNumber, incoming.trackingNumber)) {
+      return 'DY_${selectCanonicalTrackingNumber(existing.trackingNumber, incoming.trackingNumber)}';
+    }
   }
   return existing.id;
 }

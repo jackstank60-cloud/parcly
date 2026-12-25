@@ -280,13 +280,19 @@ class PackageListNotifier extends StateNotifier<List<Package>> {
         // 旧的 TB_<打码运单号> / CN_<运单号> 换成 TB_<订单号>；用户状态（已取、归档、pickedUpAt）随 existing 带过去，
         // _sync 会删掉 Hive 里的旧 key
         id: resolveMergedJdId(existing, package),
-        // 承运商与运单号：新数据更权威时（非默认值）覆盖
+        // 承运商与运单号：新数据更权威时（非默认值）覆盖；OCR 近似单号保留标准长度单号
         courier: package.courier != CourierType.other ? package.courier : existing.courier,
-        trackingNumber: keepFullTrackingNumber(
-            existing.trackingNumber,
-            package.trackingNumber.isNotEmpty && package.trackingNumber != package.id.replaceFirst('PDD_', '')
-                ? package.trackingNumber
-                : existing.trackingNumber),
+        trackingNumber: () {
+          final incomingTn = package.trackingNumber.trim().isNotEmpty &&
+                  package.trackingNumber != package.id.replaceFirst('PDD_', '')
+              ? package.trackingNumber.trim()
+              : '';
+          if (incomingTn.isEmpty) return existing.trackingNumber;
+          if (isNearDuplicateTrackingNumber(existing.trackingNumber, incomingTn)) {
+            return selectCanonicalTrackingNumber(existing.trackingNumber, incomingTn);
+          }
+          return keepFullTrackingNumber(existing.trackingNumber, incomingTn);
+        }(),
         goodsName: updatedGoodsName,
         goodsImageUrl: existing.goodsImageUrl ?? package.goodsImageUrl,
         platform: hasSpecificPlatform
@@ -500,14 +506,26 @@ class PackageListNotifier extends StateNotifier<List<Package>> {
       return idIdx;
     }
 
-    // 2) 运单号精确匹配（同一运单号必然是同一包裹）
+    // 2) 运单号精确匹配（不区分大小写）或 OCR 尾字竖线近似匹配（同一运单号必然是同一包裹）
     if (incomingTracking.isNotEmpty) {
+      final upperIncoming = incomingTracking.toUpperCase();
       // 打码单号相同不代表同一包裹：两个不同的淘宝订单不合并
-      final idx = state.indexWhere((p) =>
-          p.trackingNumber.trim() == incomingTracking &&
-          !(isMaskedTrackingNumber(incomingTracking) && isDistinctTaobaoOrder(p, package)));
+      final idx = state.indexWhere((p) {
+        final ptn = p.trackingNumber.trim().toUpperCase();
+        if (ptn.isEmpty) return false;
+        if (ptn == upperIncoming) {
+          return !(isMaskedTrackingNumber(incomingTracking) && isDistinctTaobaoOrder(p, package));
+        }
+        final involvesDyOrCn = p.platform == 'douyin' ||
+            package.platform == 'douyin' ||
+            p.platform == 'cainiao' ||
+            package.platform == 'cainiao';
+        return involvesDyOrCn &&
+            !isDistinctTaobaoOrder(p, package) &&
+            isNearDuplicateTrackingNumber(ptn, upperIncoming);
+      });
       if (idx != -1) {
-          debugPrint('[PackageListNotifier] → HIT: index=$idx (tracking match)');
+        debugPrint('[PackageListNotifier] → HIT: index=$idx (tracking match)');
         return idx;
       }
     }
@@ -519,19 +537,64 @@ class PackageListNotifier extends StateNotifier<List<Package>> {
       return maskedIdx;
     }
 
-    // 3) 取件码 + 平台一致（仅当取件码非空时才作为身份）
+    // 3) 取件码一致（同平台，或跨菜鸟驿站 CN_ ↔ 电商单合并，且双方没有冲突的不同运单号）
     if (incomingCode.isNotEmpty) {
-      final idx = state.indexWhere((p) =>
-          p.pickupCode.trim().isNotEmpty &&
-          p.pickupCode.trim() == incomingCode &&
-          (p.platform ?? '') == (package.platform ?? ''));
+      final idx = state.indexWhere((p) {
+        if (p.pickupCode.trim().isEmpty || p.pickupCode.trim() != incomingCode) {
+          return false;
+        }
+        final pPlat = p.platform ?? '';
+        final iPlat = package.platform ?? '';
+        final compatiblePlatform = pPlat == iPlat || pPlat == 'cainiao' || iPlat == 'cainiao';
+        if (!compatiblePlatform) return false;
+        final ptn = p.trackingNumber.trim().toUpperCase();
+        final itn = incomingTracking.toUpperCase();
+        if (ptn.isNotEmpty && itn.isNotEmpty && ptn != itn && !isNearDuplicateTrackingNumber(ptn, itn)) {
+          return false;
+        }
+        return true;
+      });
       if (idx != -1) {
-          debugPrint('[PackageListNotifier] → HIT: index=$idx (pickupCode match)');
+        debugPrint('[PackageListNotifier] → HIT: index=$idx (pickupCode match)');
         return idx;
       }
     }
 
-    // 3b) 京东 DOM 伪卡 ↔ 结构化真实订单号：
+    // 3b) 抖音 DY_PICKUP_*（仅取件码无单号）↔ DY_<运单号>（有单号无取件码）自动合并
+    if (package.platform == 'douyin') {
+      final incomingHasTn = incomingTracking.isNotEmpty;
+      final incomingHasCode = incomingCode.isNotEmpty;
+      if (incomingHasTn != incomingHasCode) {
+        final candidates = <int>[];
+        final incName = _cleanedGoodsName(package.goodsName);
+        for (var i = 0; i < state.length; i++) {
+          final p = state[i];
+          if (p.platform != 'douyin' || p.status.isCompleted) continue;
+          final pHasTn = p.trackingNumber.trim().isNotEmpty;
+          final pHasCode = p.pickupCode.trim().isNotEmpty;
+          if (incomingHasTn && !incomingHasCode && !pHasTn && pHasCode) {
+            candidates.add(i);
+          } else if (!incomingHasTn && incomingHasCode && pHasTn && !pHasCode) {
+            candidates.add(i);
+          }
+        }
+        if (candidates.length == 1) {
+          debugPrint('[PackageListNotifier] → HIT: index=${candidates.single} (douyin unique complement)');
+          return candidates.single;
+        }
+        if (candidates.length > 1 && _isSpecificGoodsName(incName)) {
+          final byName = candidates
+              .where((idx) => _cleanedGoodsName(state[idx].goodsName) == incName)
+              .toList();
+          if (byName.length == 1) {
+            debugPrint('[PackageListNotifier] → HIT: index=${byName.single} (douyin goodsName complement)');
+            return byName.single;
+          }
+        }
+      }
+    }
+
+    // 3c) 京东 DOM 伪卡 ↔ 结构化真实订单号：
     //     伪卡的运单号在未拉到时就是 x<hash>，与真实单号永远不等，只能按
     //     清洗后的商品名兜底。必须同时满足「唯一合成卡 + 无同名真实卡」，
     //     避免把两件同名商品误合并。
@@ -671,27 +734,61 @@ class PackageListNotifier extends StateNotifier<List<Package>> {
     return platform != 'other' && platform != 'cainiao';
   }
 
-  /// 载入时合并重复卡片：同一运单号只保留一张
+  /// 载入时合并重复卡片：同一运单号（含 OCR 近似尾字）、菜鸟↔抖音同取件码、唯一互补 DY_PICKUP_* 只保留一张
   List<Package> _consolidateLoaded(List<Package> loaded) {
     final result = <Package>[];
-    final indexByTracking = <String, int>{};
     var mergedCount = 0;
 
-    for (final p in loaded) {
-      final tn = p.trackingNumber.trim();
-      if (tn.isEmpty) {
-        result.add(p);
-        continue;
+    int findDuplicateIndex(Package p) {
+      final tn = p.trackingNumber.trim().toUpperCase();
+      final code = p.pickupCode.trim();
+
+      if (tn.isNotEmpty) {
+        for (var i = 0; i < result.length; i++) {
+          final existing = result[i];
+          final etn = existing.trackingNumber.trim().toUpperCase();
+          if (etn.isEmpty) continue;
+          if (etn == tn) {
+            if (isMaskedTrackingNumber(tn) &&
+                (isDistinctTaobaoOrder(existing, p) ||
+                    (existing.platform ?? '') != (p.platform ?? ''))) {
+              continue;
+            }
+            return i;
+          }
+          final involvesDyOrCn = existing.platform == 'douyin' ||
+              p.platform == 'douyin' ||
+              existing.platform == 'cainiao' ||
+              p.platform == 'cainiao';
+          if (involvesDyOrCn &&
+              !isDistinctTaobaoOrder(existing, p) &&
+              isNearDuplicateTrackingNumber(etn, tn)) {
+            return i;
+          }
+        }
       }
-      final idx = indexByTracking[tn];
-      if (idx == null) {
-        indexByTracking[tn] = result.length;
-        result.add(p);
-      } else if (isMaskedTrackingNumber(tn) &&
-          (isDistinctTaobaoOrder(result[idx], p) ||
-              (result[idx].platform ?? '') != (p.platform ?? ''))) {
-        // 打码单号相同：两个不同淘宝订单、或来源平台不同，都保留为两张卡，
-        // 只有同平台且非不同订单时才合并（跨平台同号无法证明是同一包裹）。
+
+      if (code.isNotEmpty) {
+        for (var i = 0; i < result.length; i++) {
+          final existing = result[i];
+          if (existing.pickupCode.trim() != code) continue;
+          final ePlat = existing.platform ?? '';
+          final pPlat = p.platform ?? '';
+          if (ePlat != pPlat && ePlat != 'cainiao' && pPlat != 'cainiao') continue;
+          final etn = existing.trackingNumber.trim().toUpperCase();
+          if (etn.isNotEmpty && tn.isNotEmpty && etn != tn && !isNearDuplicateTrackingNumber(etn, tn)) {
+            continue;
+          }
+          return i;
+        }
+      }
+
+      return -1;
+    }
+
+    for (final p in loaded) {
+      final idx = findDuplicateIndex(p);
+      if (idx == -1) {
         result.add(p);
       } else {
         result[idx] = _mergeDuplicatePair(result[idx], p);
@@ -699,8 +796,40 @@ class PackageListNotifier extends StateNotifier<List<Package>> {
       }
     }
 
+    // 存量 DY_PICKUP_* 无单号卡与唯一在途缺码抖音单号卡互补合并
+    final pickupOnlyIndices = <int>[];
+    for (var i = 0; i < result.length; i++) {
+      final p = result[i];
+      if (p.platform == 'douyin' &&
+          !p.status.isCompleted &&
+          p.trackingNumber.trim().isEmpty &&
+          p.pickupCode.trim().isNotEmpty) {
+        pickupOnlyIndices.add(i);
+      }
+    }
+    if (pickupOnlyIndices.length == 1) {
+      final pIdx = pickupOnlyIndices.single;
+      final tnOnly = <int>[];
+      for (var i = 0; i < result.length; i++) {
+        if (i == pIdx) continue;
+        final p = result[i];
+        if (p.platform == 'douyin' &&
+            !p.status.isCompleted &&
+            p.trackingNumber.trim().isNotEmpty &&
+            p.pickupCode.trim().isEmpty) {
+          tnOnly.add(i);
+        }
+      }
+      if (tnOnly.length == 1) {
+        final tIdx = tnOnly.single;
+        result[tIdx] = _mergeDuplicatePair(result[tIdx], result[pIdx]);
+        result.removeAt(pIdx);
+        mergedCount++;
+      }
+    }
+
     if (mergedCount > 0) {
-      debugPrint('[PackageListNotifier] Consolidated $mergedCount duplicate package(s) by tracking number');
+      debugPrint('[PackageListNotifier] Consolidated $mergedCount duplicate package(s)');
     }
     return result;
   }
@@ -730,7 +859,15 @@ class PackageListNotifier extends StateNotifier<List<Package>> {
     final resolvedStation =
         isUnknownStationLabel(preferredStation) ? null : preferredStation;
 
+    final mergedId = resolveMergedJdId(secondary, primary);
+    final mergedTracking = selectCanonicalTrackingNumber(
+      primary.trackingNumber,
+      secondary.trackingNumber,
+    );
+
     return primary.copyWith(
+      id: mergedId,
+      trackingNumber: mergedTracking,
       courier: primary.courier != CourierType.other ? primary.courier : secondary.courier,
       goodsName: _isSpecificGoodsName(primary.goodsName)
           ? primary.goodsName

@@ -115,6 +115,7 @@ class DouyinCaptureNotifier extends StateNotifier<DouyinCaptureState> {
   final Ref _ref;
   final DouyinCaptureStore _store;
   final DouyinCaptureBridge _bridge;
+  bool _draining = false;
 
   DouyinCaptureNotifier(
     this._ref, {
@@ -197,28 +198,34 @@ class DouyinCaptureNotifier extends StateNotifier<DouyinCaptureState> {
     );
   }
 
-  /// 排空原生持久化队列并写入 [packageListProvider]
+  /// 排空原生持久化队列并写入 [packageListProvider]（防重入互斥）
   Future<int> drainNativeCaptures({bool triggerFollowupSync = false}) async {
-    final local = _ref.read(packageListProvider);
-    final drained = await _bridge.drainNativeCaptures(localPackages: local);
-    if (drained.isEmpty) return 0;
+    if (_draining) return 0;
+    _draining = true;
+    try {
+      final local = _ref.read(packageListProvider);
+      final drained = await _bridge.drainNativeCaptures(localPackages: local);
+      if (drained.isEmpty) return 0;
 
-    final notifier = _ref.read(packageListProvider.notifier);
-    var needsTraceSync = false;
-    for (final pkg in drained) {
-      notifier.addPackage(pkg);
-      if (pkg.platform == 'douyin' &&
-          pkg.trackingNumber.trim().length >= 10 &&
-          (pkg.rawTimelineJson == null || pkg.rawTimelineJson!.isEmpty)) {
-        needsTraceSync = true;
+      final notifier = _ref.read(packageListProvider.notifier);
+      var needsTraceSync = false;
+      for (final pkg in drained) {
+        notifier.addPackage(pkg);
+        if (pkg.platform == 'douyin' &&
+            pkg.trackingNumber.trim().length >= 10 &&
+            (pkg.rawTimelineJson == null || pkg.rawTimelineJson!.isEmpty)) {
+          needsTraceSync = true;
+        }
       }
-    }
 
-    if (triggerFollowupSync && needsTraceSync) {
-      _syncDouyinOnly();
+      if (triggerFollowupSync && needsTraceSync) {
+        _syncDouyinOnly();
+      }
+      await refreshPermissions();
+      return drained.length;
+    } finally {
+      _draining = false;
     }
-    await refreshPermissions();
-    return drained.length;
   }
 
   /// 前台切回时扫描剪贴板未收录快递单号

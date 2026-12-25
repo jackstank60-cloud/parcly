@@ -45,6 +45,12 @@ object DouyinOcrHelper {
         """(?<!\d)(\d{3,5}(?:\s+\d{3,5}){2,3})(?!\d)"""
     )
 
+    private val COPY_DIVIDER_REGEX = Regex("""([A-Za-z0-9])\s*[|｜丨Il]\s*复制""")
+
+    private val WAYBILL_SPURIOUS_TRAILING_ONE_REGEX = Regex(
+        """(?i)(?<![A-Za-z0-9])(SF\d{13}|YT\d{13}|JT\d{13}|JD[A-Z0-9]{13}|77\d{13}|(?:73|75|76|78)\d{12}|(?:43|46)\d{11}|(?:43|46)\d{13}|9[78]\d{11})1(?=\s*复制)"""
+    )
+
     private val LEADING_BADGE_REGEX = Regex("^[0-9+\\s]+")
 
     @Volatile
@@ -240,13 +246,16 @@ object DouyinOcrHelper {
         return out.sortedBy { it.second.top }
     }
 
-    /** 对 OCR 输出行追加去空格/修字符的候选运单号文本，不改动原始语义行 */
+    /** 对 OCR 输出行清理「| 复制」竖线干扰并追加去空格/修字符的候选运单号文本 */
     fun normalizeLinesForParser(rawLines: List<String>): List<String> {
         val out = LinkedHashSet<String>(rawLines.size + 8)
         for (line in rawLines) {
-            out.add(line)
+            val sanitized = line
+                .replace(COPY_DIVIDER_REGEX, "$1 复制")
+                .replace(WAYBILL_SPURIOUS_TRAILING_ONE_REGEX, "$1")
+            out.add(sanitized)
 
-            WAYBILL_SPACED_PREFIX_REGEX.findAll(line).forEach { m ->
+            WAYBILL_SPACED_PREFIX_REGEX.findAll(sanitized).forEach { m ->
                 val prefix = m.groupValues[1].uppercase()
                 val body = m.groupValues[2]
                     .replace(" ", "")
@@ -257,7 +266,7 @@ object DouyinOcrHelper {
                 }
             }
 
-            WAYBILL_SPACED_DIGITS_REGEX.findAll(line).forEach { m ->
+            WAYBILL_SPACED_DIGITS_REGEX.findAll(sanitized).forEach { m ->
                 val collapsed = m.groupValues[1].replace(" ", "")
                 if (collapsed.length in 12..15) {
                     out.add(collapsed)
