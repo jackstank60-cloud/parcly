@@ -6,6 +6,7 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -58,12 +59,17 @@ class DouyinSyncOverlay(
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             maxLines = 1
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = (context.resources.displayMetrics.widthPixels * 0.66f).toInt()
         }
 
         val stopBtn = TextView(context).apply {
             text = "停止"
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 1
+            isSingleLine = true
             setPadding((10 * density).toInt(), (4 * density).toInt(), (10 * density).toInt(), (4 * density).toInt())
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE

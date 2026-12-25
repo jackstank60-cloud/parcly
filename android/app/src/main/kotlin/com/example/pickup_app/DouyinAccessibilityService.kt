@@ -2,9 +2,13 @@ package com.example.pickup_app
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.DisplayMetrics
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
@@ -141,12 +145,44 @@ class DouyinAccessibilityService : AccessibilityService() {
         }
 
         val lines = collectVisibleTexts()
+        val joined = lines.joinToString("\n")
+
+        // 手动点「抓」悬浮球时，若无障碍树未拿到运单号/取件码（如 Lynx 画布），自动用端侧离线 OCR 兜底
+        if (manual && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && (lines.isEmpty() || !hasStrongWaybillOrCodeSignal(joined))) {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            val (w, h) = if (wm != null) {
+                val b = wm.maximumWindowMetrics.bounds
+                b.width() to b.height()
+            } else {
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                resources.displayMetrics.let { it.widthPixels to it.heightPixels }
+            }
+            DouyinOcrHelper.captureAndRecognize(this, w, h) { snapshot, _ ->
+                val merged = LinkedHashSet<String>(lines.size + (snapshot?.lines?.size ?: 0))
+                merged.addAll(lines)
+                snapshot?.lines?.let(merged::addAll)
+                if (merged.isEmpty()) {
+                    showToast("未识别到当前页面物流信息，请稍后再试")
+                    return@captureAndRecognize
+                }
+                val enqueued = DouyinCaptureQueue.enqueue(
+                    context = this,
+                    source = "accessibility_manual",
+                    packageName = pkg,
+                    lines = merged.toList(),
+                    force = true
+                )
+                showToast(if (enqueued) "已识别抖音物流页面，切回 Parcly 查看" else "当前页面已采集")
+            }
+            return
+        }
+
         if (lines.isEmpty()) {
             if (manual) showToast("未读取到当前页面内容，请稍后再试")
             return
         }
 
-        val joined = lines.joinToString("\n")
         if (!manual) {
             if (!looksLikeLogisticsOrOrderPage(joined)) return
             val screenHash = joined.hashCode()

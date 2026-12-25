@@ -12,3 +12,10 @@
 }
 -keep,allowobfuscation,allowshrinking class com.google.gson.reflect.TypeToken
 -keep,allowobfuscation,allowshrinking class * extends com.google.gson.reflect.TypeToken
+
+# Google ML Kit Bundled Chinese Text Recognition (offline)
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.libraries.vision.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_text_bundled_common.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.j2objc.annotations.**

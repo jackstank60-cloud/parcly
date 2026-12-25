@@ -49,6 +49,8 @@ kotlin {
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
     implementation("androidx.webkit:webkit:1.15.0")
+    // 端侧离线中文 OCR：用于穿透字节 Lynx 画布读取「我→待收货→物流详情」，零联网、不依赖 Google Play 服务
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 }
 
 flutter {
