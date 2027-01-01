@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,6 +11,7 @@ import 'package:pickup_app/platform/connectors/platform_connector.dart';
 import 'package:pickup_app/platform/storage/hive_adapters.dart';
 import 'package:pickup_app/platform/storage/hive_package.dart';
 import 'package:pickup_app/platform/sync/sync_history_manager.dart';
+import 'package:pickup_app/ui/providers/package_provider.dart';
 
 Package _makePkg(PackageStatus status, {String id = 'PDD_990101-000000000000001'}) {
   return Package(
@@ -219,6 +221,172 @@ void main() {
       expect(c.cancelSyncCalled, isTrue);
       expect(c.streamCancelled, isTrue);
       expect(manager.lastIssue, contains('拼多多'));
+    });
+
+    test('Hive 启动自愈自动清理已落库的 PO- 父单幽灵卡并保留真实快递单', () async {
+      final box = Hive.box<HivePackage>(kPackagesBox);
+      await box.add(
+        HivePackage.fromPackage(
+          Package(
+            id: 'PDD_PO-990101-000000000000001',
+            trackingNumber: 'PO-990101-000000000000001',
+            courier: CourierType.other,
+            goodsName: '拼多多包裹',
+            urgency: UrgencyLevel.normal,
+            status: PackageStatus.transit,
+            addedAt: DateTime(2026, 11, 1),
+            platform: 'pdd',
+          ),
+        ),
+      );
+      await box.add(
+        HivePackage.fromPackage(
+          Package(
+            id: 'PDD_990101-000000000000002',
+            trackingNumber: 'JT0000000000001',
+            courier: CourierType.jt,
+            goodsName: '示例美白牙膏',
+            description: '您的快件正在派送中',
+            urgency: UrgencyLevel.normal,
+            status: PackageStatus.delivering,
+            addedAt: DateTime(2026, 11, 2),
+            platform: 'pdd',
+          ),
+        ),
+      );
+
+      final freshContainer = ProviderContainer();
+      addTearDown(freshContainer.dispose);
+      final loaded = freshContainer.read(packageListProvider);
+
+      expect(loaded.map((p) => p.id).toList(), ['PDD_990101-000000000000002']);
+      // 再次通过 addPackage 注入 PO- 卡也应被拦截
+      freshContainer.read(packageListProvider.notifier).addPackage(
+            Package(
+              id: 'PDD_PO-990102-000000000000003',
+              trackingNumber: 'PO-990102-000000000000003',
+              courier: CourierType.other,
+              goodsName: '拼多多包裹',
+              urgency: UrgencyLevel.normal,
+              status: PackageStatus.transit,
+              addedAt: DateTime(2026, 11, 2),
+              platform: 'pdd',
+            ),
+          );
+      expect(
+        freshContainer.read(packageListProvider).map((p) => p.id).toList(),
+        ['PDD_990101-000000000000002'],
+      );
+    });
+  });
+
+  group('PDD 非快递父单 PO- 与空壳占位卡过滤', () {
+    final connector = PddH5Connector();
+
+    test('PO- 前缀被识别为非快递父单，普通数字单号不受影响', () {
+      expect(isPddNonExpressOrderSn('PO-990101-000000000000001'), isTrue);
+      expect(isPddNonExpressOrderSn('po-990101-000000000000001'), isTrue);
+      expect(isPddNonExpressOrderSn('PDD_PO-990101-000000000000001'), isTrue);
+      expect(isPddNonExpressOrderSn('990101-000000000000001'), isFalse);
+    });
+
+    test('_extractOrders 跳过 PO- 外壳并继续提取其内部真实子单', () {
+      final raw = jsonEncode({
+        'orders': [
+          {
+            'order_sn': 'PO-990101-000000000000001',
+            'order_goods': [
+              {'goods_id': 1001, 'goods_name': '示例蔬菜'},
+            ],
+          },
+          {
+            'order_sn': 'PO-990101-000000000000002',
+            'sub_orders': [
+              {
+                'order_sn': '990101-000000000000003',
+                'goods_name': '示例牙膏套装',
+                'order_status_prompt': '待收货',
+                'tracking_desc': '您的快件离开【示例南转运中心】，已发往【示例北转运中心】',
+              },
+            ],
+          },
+        ],
+      });
+      final extracted = connector.extractOrdersForTest(raw);
+      expect(extracted, hasLength(1));
+      expect(extracted.single['order_sn'], '990101-000000000000003');
+    });
+
+    test('_parseOrder 丢弃 PO-、空壳对象、待付款/拼团中/多多买菜订单', () {
+      expect(
+        connector.parseOrderForTest({
+          'order_sn': 'PO-990101-000000000000001',
+          'goods_name': '拼多多包裹',
+        }),
+        isNull,
+      );
+      expect(
+        connector.parseOrderForTest({
+          'order_sn': '990101-000000000000004',
+        }),
+        isNull,
+      );
+      expect(
+        connector.parseOrderForTest({
+          'order_sn': '990101-000000000000005',
+          'goods_name': '示例未付款商品',
+          'order_status_prompt': '待付款',
+        }),
+        isNull,
+      );
+      expect(
+        connector.parseOrderForTest({
+          'order_sn': '990101-000000000000006',
+          'goods_name': '示例拼团商品',
+          'order_status_prompt': '拼团中',
+        }),
+        isNull,
+      );
+      expect(
+        connector.parseOrderForTest({
+          'order_sn': '990101-000000000000007',
+          'goods_name': '示例蔬菜包',
+          'order_status_prompt': '多多买菜待自提',
+        }),
+        isNull,
+      );
+    });
+
+    test('裸已完成无轨迹项 hasExplicitActiveSignal=false 且排在真活跃在途之后', () {
+      final active = connector.parseOrderForTest({
+        'order_sn': '990101-000000000000008',
+        'goods_name': '示例牙膏',
+        'order_status_prompt': '待收货',
+        'tracking_desc': '运输中 离开【示例南转运中心】',
+      });
+      final bareCompleted = connector.parseOrderForTest({
+        'order_sn': '990101-000000000000009',
+        'goods_name': '示例旧商品',
+        'order_status_prompt': '已完成',
+      });
+
+      expect(active, isNotNull);
+      expect(active!.hasExplicitActiveSignal, isTrue);
+      expect(bareCompleted, isNotNull);
+      expect(bareCompleted!.hasExplicitActiveSignal, isFalse);
+
+      expect(
+        pddEnrichPriority(
+          active.package,
+          hasExplicitActiveSignal: active.hasExplicitActiveSignal,
+        ),
+        lessThan(
+          pddEnrichPriority(
+            bareCompleted.package,
+            hasExplicitActiveSignal: bareCompleted.hasExplicitActiveSignal,
+          ),
+        ),
+      );
     });
   });
 }

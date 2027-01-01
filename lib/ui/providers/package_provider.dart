@@ -75,6 +75,12 @@ class PackageListNotifier extends StateNotifier<List<Package>> {
             needsHiveSync = true;
             continue;
           }
+          // 清理拼多多非快递父单（PO-）与空壳占位卡（无商品名/无运单号/无轨迹）
+          if (isPddPhantomPackage(pkg)) {
+            debugPrint('[PackageListNotifier] Pruning phantom PDD package: ${packageIdForLog(pkg.id)}');
+            needsHiveSync = true;
+            continue;
+          }
           // 清理存量误导入的餐饮外卖与秒送即时订单（非快递包裹）。
           // 只清「DOM 时代遗留的合成 id 卡」：结构化真实单即使商品名带渠道词，
           // 也可能是正常快递（如外卖打包盒/骑手手套），不能删除。
@@ -199,6 +205,10 @@ class PackageListNotifier extends StateNotifier<List<Package>> {
   }
 
   void addPackage(Package package) {
+    if (isPddPhantomPackage(package)) {
+      debugPrint('[PackageListNotifier] Ignoring phantom PDD package: ${packageIdForLog(package.id)}');
+      return;
+    }
     if (PlatformAuthStore().isBlacklisted(package.id, trackingNumber: package.trackingNumber)) {
       debugPrint('[PackageListNotifier] Package ${packageIdForLog(package.id)} is in deleted blacklist, skipping');
       return;

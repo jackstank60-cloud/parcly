@@ -90,25 +90,62 @@ String extractPddUidFromCookieString(String cookies) {
   return m?.group(1) ?? '';
 }
 
+/// 判断是否为拼多多非普通快递主单号（如组合支付父单 / 多多买菜 `PO-261211-...`）。
+/// 真实拼多多快递订单号形如 `261228-123456789012345`，不会带 `PO-` 前缀。
+bool isPddNonExpressOrderSn(String value) {
+  final upper = value.trim().toUpperCase();
+  if (upper.isEmpty) return false;
+  return upper.startsWith('PO-') || upper.startsWith('PDD_PO-');
+}
+
+/// 判断是否为拼多多幽灵/占位包裹卡片（父单 `PO-` 或既无商品名、无快递公司、无运单号、无轨迹的空壳卡）。
+/// 用于同步入库拦截与 Hive 启动自愈清理。
+bool isPddPhantomPackage(Package pkg) {
+  if (pkg.platform != 'pdd') return false;
+  if (isPddNonExpressOrderSn(pkg.id) ||
+      isPddNonExpressOrderSn(pkg.trackingNumber)) {
+    return true;
+  }
+  final orderSn = pkg.id.startsWith('PDD_') ? pkg.id.substring(4) : pkg.id;
+  final hasNoRealTracking =
+      pkg.trackingNumber.trim().isEmpty || pkg.trackingNumber.trim() == orderSn;
+  final hasDefaultName =
+      pkg.goodsName == null ||
+      pkg.goodsName!.trim().isEmpty ||
+      pkg.goodsName!.trim() == '拼多多包裹';
+  final hasNoTrace =
+      pkg.description.trim().isEmpty &&
+      (pkg.rawTimelineJson == null || pkg.rawTimelineJson!.trim().isEmpty) &&
+      pkg.pickupCode.trim().isEmpty;
+  return hasNoRealTracking &&
+      hasDefaultName &&
+      pkg.courier == CourierType.other &&
+      hasNoTrace;
+}
+
 /// 拼多多详情补全优先级（数值越小越优先）：
 /// 活跃包裹（待取件/派送中/运输中/待发货）严格排在历史已完成订单之前，
 /// 避免首次绑定或历史订单较多时在单平台 20s 超时前还没处理到在途包裹。
 @visibleForTesting
-int pddEnrichPriority(Package pkg, {bool localActive = false}) {
+int pddEnrichPriority(
+  Package pkg, {
+  bool localActive = false,
+  bool hasExplicitActiveSignal = true,
+}) {
   switch (pkg.status) {
     case PackageStatus.arrived:
       return 0;
     case PackageStatus.delivering:
       return 1;
     case PackageStatus.transit:
-      return 2;
+      return hasExplicitActiveSignal ? 2 : 4;
     case PackageStatus.pendingShipment:
       return 3;
     case PackageStatus.pickedUp:
-      return localActive ? 4 : 5;
+      return localActive ? 5 : 6;
     case PackageStatus.archived:
     case PackageStatus.rejected:
-      return 6;
+      return 7;
   }
 }
 
@@ -540,9 +577,11 @@ class PddH5Connector implements PlatformConnector {
         pendingEntries.sort((a, b) => pddEnrichPriority(
               a.meta.pkg,
               localActive: a.localActive,
+              hasExplicitActiveSignal: a.meta.hasExplicitActiveSignal,
             ).compareTo(pddEnrichPriority(
               b.meta.pkg,
               localActive: b.localActive,
+              hasExplicitActiveSignal: b.meta.hasExplicitActiveSignal,
             )));
         final pendingCodes = <String, _PddOrder>{
           for (final e in pendingEntries) e.orderSn: e.meta,
@@ -678,11 +717,16 @@ class PddH5Connector implements PlatformConnector {
           '[PDD NewMode] 本轮同步时间预算已到，剩余 $remaining 单退回列表状态/延后补全',
         );
         for (var j = i; j < entries.length; j++) {
-          final remBase = entries[j].value.pkg;
+          final remMeta = entries[j].value;
+          final remBase = remMeta.pkg;
+          if (isPddPhantomPackage(remBase)) continue;
           final remLocal = _localPackageById(remBase.id);
           if (!remBase.status.isCompleted) {
-            // 活跃包裹退回列表态输出，确保不丢单
-            yield remBase;
+            // 仅当列表侧有明确活跃物流信号时才退回列表态输出，
+            // 防止裸「已完成/待评价」等无轨迹兜底项未核实就被推成首页「运送中」
+            if (remMeta.hasExplicitActiveSignal) {
+              yield remBase;
+            }
           } else {
             final recovered = PddFalsePickupHeal.recoverAfterEnrichFailure(
               local: remLocal,
@@ -1883,9 +1927,29 @@ class PddH5Connector implements PlatformConnector {
 
   // ────────────────── 解析 ──────────────────
 
+  /// 单测辅助：直接触发订单列表 JSON 抽取
+  @visibleForTesting
+  List<Map<String, dynamic>> extractOrdersForTest(String jsonStr) =>
+      _extractOrders(jsonStr);
+
+  /// 单测辅助：直接触发单笔列表订单解析（被过滤或非法时返回 null）
+  @visibleForTesting
+  ({Package package, bool hasExplicitActiveSignal})? parseOrderForTest(
+    Map<String, dynamic> o,
+  ) {
+    final parsed = _parseOrder(o);
+    if (parsed == null || parsed.isFiltered) return null;
+    return (
+      package: parsed.package,
+      hasExplicitActiveSignal: parsed.orderMeta.hasExplicitActiveSignal,
+    );
+  }
+
   _ParsedOrder? _parseOrder(Map<String, dynamic> o) {
     final orderSn = _firstString(o, const ['order_sn', 'orderSn', 'order_id', 'orderId', 'mall_order_sn'])
         .ifBlank(_firstStringDeep(o, const ['order_sn', 'orderSn'], 3));
+    if (isPddNonExpressOrderSn(orderSn)) return null;
+
     final statusPrompt = _firstString(o, const [
       'order_status_prompt', 'order_prompt', 'status_prompt_text',
       'order_status_text', 'status_desc', 'statusDesc', 'order_status',
@@ -1895,7 +1959,7 @@ class PddH5Connector implements PlatformConnector {
       'tracking_number', 'tracking_no', 'mail_no', 'mailNo', 'express_no', 'logistics_no', 'waybill_no',
     ]).ifBlank(orderSn);
 
-    if (trackingNo.isEmpty) return null;
+    if (trackingNo.isEmpty || isPddNonExpressOrderSn(trackingNo)) return null;
 
     final rawGoodsName = _firstStringDeep(o, const [
       'goods_name', 'goodsName', 'goods_title', 'goods_brief', 'product_name', 'item_name',
@@ -1910,6 +1974,16 @@ class PddH5Connector implements PlatformConnector {
     final descText = _firstStringDeep(o, const [
       'tracking_desc', 'logistics_desc', 'bottom_left_content', 'status_desc', 'desc', 'text',
     ], 4);
+
+    // 空壳对象（既无商品名，又无状态/轨迹，也没有真实运单号）绝不是有效快递包裹
+    final hasActiveTracking = trackingNo.isNotEmpty && trackingNo != orderSn;
+    if (!hasActiveTracking &&
+        rawGoodsName.trim().isEmpty &&
+        statusPrompt.trim().isEmpty &&
+        descText.trim().isEmpty) {
+      return null;
+    }
+
     final allText = '$statusPrompt $descText';
 
     // 列表接口偶尔直接带取件码
@@ -1958,14 +2032,42 @@ class PddH5Connector implements PlatformConnector {
       addedAt: DateTime.now(),
     );
 
-    // 若订单已退款/关闭，但商家已发货并存在真实运单号，说明包裹仍在物理运输中，不予过滤
-    final hasActiveTracking = trackingNo.isNotEmpty && trackingNo != orderSn;
-    final isClosedOrRefunded = statusPrompt.contains('退款') || statusPrompt.contains('已关闭') || statusPrompt.contains('取消');
-    final isFiltered = isClosedOrRefunded && !hasActiveTracking;
+    // 若订单已退款/关闭/未付款/拼团中/多多买菜，但不存在真实物理运单号，则过滤掉
+    const nonExpressPrompts = [
+      '退款', '已关闭', '取消', '待付款', '未付款', '未支付', '待支付',
+      '待分享', '拼团中', '待成团', '拼单中', '多多买菜', '已核销', '充值成功',
+    ];
+    final isNonExpress = nonExpressPrompts.any(statusPrompt.contains) ||
+        allText.contains('多多买菜') ||
+        allText.contains('团长自提') ||
+        allText.contains('到店核销');
+    final isFiltered = isNonExpress && !hasActiveTracking;
+
+    // 区分「明确活跃包裹」与「因裸已完成/待评价/空文案触发兜底 transit 的待核实项」
+    final hasExplicitActiveSignal =
+        status == PackageStatus.arrived ||
+        status == PackageStatus.delivering ||
+        status == PackageStatus.pendingShipment ||
+        (status == PackageStatus.transit &&
+            (statusPrompt.contains('待收货') ||
+                statusPrompt.contains('运输中') ||
+                statusPrompt.contains('已发货') ||
+                statusPrompt.contains('派送') ||
+                statusPrompt.contains('派件') ||
+                statusPrompt.contains('待取') ||
+                LogisticsStatusEngine.isActiveLogisticsText(descText) ||
+                (hasActiveTracking &&
+                    !statusPrompt.contains('完成') &&
+                    !statusPrompt.contains('评价') &&
+                    !statusPrompt.contains('签收') &&
+                    !statusPrompt.contains('交易成功'))));
 
     return _ParsedOrder(
       package: pkg,
-      orderMeta: _PddOrder(pkg: pkg),
+      orderMeta: _PddOrder(
+        pkg: pkg,
+        hasExplicitActiveSignal: hasExplicitActiveSignal,
+      ),
       isFiltered: isFiltered,
     );
   }
@@ -1986,7 +2088,15 @@ class PddH5Connector implements PlatformConnector {
     void walk(dynamic node) {
       if (node is Map) {
         final m = node.cast<String, dynamic>();
-        final isOrder = orderKeys.any((k) => m[k] is String || m[k] is num) ||
+        final directSn = _firstString(m, orderKeys);
+        // 组合支付父单 / 多多买菜父单（PO-...）本身不是快递包裹，跳过外壳并继续深入提取其真实子单
+        if (isPddNonExpressOrderSn(directSn)) {
+          for (final v in m.values) {
+            walk(v);
+          }
+          return;
+        }
+        final isOrder = directSn.isNotEmpty ||
             trackKeys.any((k) => m[k] is String || m[k] is num);
         if (isOrder) {
           result.add(m);
@@ -2128,7 +2238,14 @@ class _PddOrder {
   /// 旧件采信完成必须依赖列表侧「已取件」，不能只凭本地旧 pickedUp。
   final bool fromList;
 
-  _PddOrder({required this.pkg, this.fromList = true});
+  /// 列表侧是否具备明确的活跃物流信号（用于与裸「已完成/待评价」兜底项区分）。
+  final bool hasExplicitActiveSignal;
+
+  _PddOrder({
+    required this.pkg,
+    this.fromList = true,
+    this.hasExplicitActiveSignal = true,
+  });
 }
 
 class PddDetailResult {
