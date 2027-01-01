@@ -34,12 +34,16 @@ final List<PlatformInfo> kPlatforms = List.unmodifiable([
     ),
 ]);
 
-/// 只同步这一个平台（重新登录后用，不打扰其他平台）。
-Future<int> syncSinglePlatform(WidgetRef ref, String platform) {
+/// 只同步这一个平台（手动点击或重新登录后用，不打扰其他平台）。
+Future<int> syncSinglePlatform(
+  WidgetRef ref,
+  String platform, {
+  bool force = true,
+}) {
   final manager = ref.read(connectorManagerProvider);
   final connectors =
       manager.realConnectors.where((c) => c.platformId == platform.toLowerCase()).toList();
-  return manager.syncWithConnectors(connectors);
+  return manager.syncWithConnectors(connectors, force: force);
 }
 
 /// 打开某个平台的登录（或重新登录）页面。登录成功返回 true。

@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/engine/platform_auth_status.dart' show platformIssueKeyword;
 import '../../platform/connectors/connector_manager.dart';
 import '../../platform/storage/platform_auth_store.dart';
 import '../constants/app_constants.dart';
@@ -13,6 +15,7 @@ import '../providers/douyin_capture_provider.dart';
 import '../providers/platform_auth_status_provider.dart';
 import '../screens/douyin/douyin_config_sheet.dart';
 import '../screens/login/platform_login_flow.dart';
+import '../screens/pdd/pdd_web_screen.dart';
 
 /// 首页顶部的平台登录状态条（P4 / P25 / P34，见 docs/pickup_app-界面.md）。
 ///
@@ -278,8 +281,21 @@ class _PlatformChip extends ConsumerWidget {
     }
   }
 
+  static String? _issueForPlatform(String? liveIssue, String platformId) {
+    if (liveIssue == null || liveIssue.trim().isEmpty) return null;
+    final keyword = platformIssueKeyword(platformId);
+    for (final seg in liveIssue.split(RegExp('[；;\n]'))) {
+      final trimmed = seg.trim();
+      if (trimmed.contains(keyword)) return trimmed;
+    }
+    return null;
+  }
+
   void _showPlatformSheet(BuildContext context, WidgetRef ref) {
     final bound = PlatformAuthStore().getBoundTime(info.id);
+    final manager = ref.read(connectorManagerProvider);
+    final specificIssue = _issueForPlatform(manager.lastIssue, info.id);
+    final messenger = ScaffoldMessenger.maybeOf(context);
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -302,7 +318,7 @@ class _PlatformChip extends ConsumerWidget {
               Text(
                 [
                   status == PlatformAuthStatus.syncFailed
-                      ? '登录正常，上次同步出错了，已保留旧数据'
+                      ? (specificIssue ?? '登录正常，上次同步出错了，已保留旧数据')
                       : '登录正常',
                   if (bound != null) '${_formatDate(bound)} 绑定',
                 ].join(' · '),
@@ -319,10 +335,43 @@ class _PlatformChip extends ConsumerWidget {
                   label: const Text('立即同步这个平台'),
                   onPressed: () {
                     Navigator.pop(sheetContext);
-                    syncSinglePlatform(ref, info.id);
+                    unawaited(
+                      syncSinglePlatform(ref, info.id).then((_) {
+                        final issue = _issueForPlatform(
+                          manager.lastIssue,
+                          info.id,
+                        );
+                        messenger?.hideCurrentSnackBar();
+                        messenger?.showSnackBar(
+                          SnackBar(
+                            content: Text(issue ?? '${info.shortName}同步完成'),
+                            behavior: SnackBarBehavior.floating,
+                            duration: const Duration(seconds: 4),
+                            persist: false,
+                          ),
+                        );
+                      }),
+                    );
                   },
                 ),
               ),
+              if (info.id == 'pdd' && status == PlatformAuthStatus.syncFailed) ...[
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    icon: const Icon(Icons.open_in_browser_rounded, size: 18),
+                    label: const Text('打开拼多多页面检查 / 完成验证'),
+                    onPressed: () {
+                      Navigator.pop(sheetContext);
+                      PddWebScreen.open(
+                        context,
+                        url: 'https://mobile.yangkeduo.com/orders.html',
+                      );
+                    },
+                  ),
+                ),
+              ],
             ],
           ),
         ),

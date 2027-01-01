@@ -82,6 +82,84 @@ final RegExp _pddDeliveringStationReg = RegExp(
   r'(?:已到达|到达|发往|离开|存放|送至)[^，,\n]{0,12}(?:网点|营业部|分部|派件站|派送站|配送站)',
 );
 
+/// 从已存储的拼多多 Cookie 串中提取用户 UID（仅保留数字/字母，安全拼接到 JS）
+@visibleForTesting
+String extractPddUidFromCookieString(String cookies) {
+  final m = RegExp(r'(?:^|;\s*)(?:pdd_user_id|pdduid)=([A-Za-z0-9_\-]+)')
+      .firstMatch(cookies);
+  return m?.group(1) ?? '';
+}
+
+/// 拼多多详情补全优先级（数值越小越优先）：
+/// 活跃包裹（待取件/派送中/运输中/待发货）严格排在历史已完成订单之前，
+/// 避免首次绑定或历史订单较多时在单平台 20s 超时前还没处理到在途包裹。
+@visibleForTesting
+int pddEnrichPriority(Package pkg, {bool localActive = false}) {
+  switch (pkg.status) {
+    case PackageStatus.arrived:
+      return 0;
+    case PackageStatus.delivering:
+      return 1;
+    case PackageStatus.transit:
+      return 2;
+    case PackageStatus.pendingShipment:
+      return 3;
+    case PackageStatus.pickedUp:
+      return localActive ? 4 : 5;
+    case PackageStatus.archived:
+    case PackageStatus.rejected:
+      return 6;
+  }
+}
+
+/// 拼多多详情补全是否已耗尽本轮时间预算（纯函数，便于单测）
+@visibleForTesting
+bool pddEnrichBudgetExhausted(DateTime deadline, {DateTime? now}) =>
+    !(now ?? DateTime.now()).isBefore(deadline);
+
+/// 判定某笔订单在拿到 `order.html` 的 `window.rawData` 后，是否可以跳过耗时的 `goods_express` 深挖。
+///
+/// - 正常已完结订单：直接跳过；
+/// - P44 假完成候选（无用户 `pickedUpAt`）：仅当 `order.html` 同时给出官方签收标记
+///   且 `rawTraces` 非空、最新一条轨迹明确属于「已签收/已取走」而非在途/派送/待取时，
+///   才跳过 `goods_express` 深挖；若轨迹为空或最新轨迹仍活跃，仍继续深挖以保证 P44 回滚。
+@visibleForTesting
+bool shouldSkipPddExpressDeepDive({
+  required bool fakePickedUp,
+  required PackageStatus? baseStatus,
+  required String pddStatus,
+  required String pddStatusDesc,
+  required List<Map<String, dynamic>>? rawTraces,
+}) {
+  if (baseStatus == PackageStatus.archived ||
+      baseStatus == PackageStatus.rejected) {
+    return true;
+  }
+  final orderSigned = pddStatus == 'SIGNED' || pddStatusDesc == '已签收';
+  if (!fakePickedUp) {
+    return baseStatus == PackageStatus.pickedUp || orderSigned;
+  }
+  if (!orderSigned || rawTraces == null || rawTraces.isEmpty) {
+    return false;
+  }
+  Map<String, dynamic> newest = rawTraces.first;
+  var newestNorm = normalizeTraceTime((newest['time'] ?? '').toString()) ?? '';
+  for (final t in rawTraces.skip(1)) {
+    final norm = normalizeTraceTime((t['time'] ?? '').toString()) ?? '';
+    if (norm.compareTo(newestNorm) > 0) {
+      newestNorm = norm;
+      newest = t;
+    }
+  }
+  final traceStatus = (newest['status'] ?? '').toString().trim().toUpperCase();
+  final traceInfo = (newest['info'] ?? newest['text'] ?? '').toString().trim();
+  final action = LogisticsStatusEngine.classifyNode(traceInfo);
+  if (LogisticsStatusEngine.isActiveLogisticsAction(action)) {
+    return false;
+  }
+  return traceStatus == 'SIGNED' || action == LogisticsNodeAction.signed;
+}
+
 /// 保活探活结果
 ///
 /// 只表达两种可判定的结局；「无法判定」（正忙 / 网络异常）由
@@ -120,6 +198,7 @@ class PddH5Connector implements PlatformConnector {
   @override
   Future<void> cancelSync() async {
     _cancelled = true;
+    _lastSyncAborted = true;
     _bridgeGeneration++;
     final bc = _bridgeCompleter;
     _bridgeCompleter = null;
@@ -134,9 +213,16 @@ class PddH5Connector implements PlatformConnector {
 
   /// 同步与保活探活共用同一个 WebView，用互斥位串行化，避免两个 loadRequest 互相打断
   bool _busy = false;
+  int _syncRunId = 0;
+
+  /// 上一轮是否因超时/取消中断；中断后下次同步跳过快速路径，强制重新加载 orders.html
+  bool _lastSyncAborted = false;
 
   /// 连接器管理器超时/离开页面时置位，让正在跑的 stream 尽快退出
   bool _cancelled = false;
+
+  /// 单轮同步总预算（留足裕量低于 ConnectorManager 的 20s 单腿硬超时）
+  static const Duration _syncBudget = Duration(seconds: 15);
 
   /// 物流时间线缓存：orderSn -> (抓取时的列表最新轨迹, 时间线 JSON)
   /// 列表接口返回的最新轨迹未发生变化时，说明包裹没有新动态，直接复用缓存，无需再次深挖详情页。
@@ -312,8 +398,10 @@ class PddH5Connector implements PlatformConnector {
     }
 
     _busy = true;
+    final runId = ++_syncRunId;
     _cancelled = false;
     _lastSyncSucceeded = false;
+    final syncDeadline = DateTime.now().add(_syncBudget);
     final alreadyExpiredAtStart = _authStore.isExpired('pdd');
     try {
       // P44-g+：免网络硬路径——列表/详情都拿不到时，也必须把 Hive 里的假 pickedUp
@@ -338,7 +426,10 @@ class PddH5Connector implements PlatformConnector {
 
       try {
         // ── 阶段 1：订单列表 ─────────────────────────────────
-        final listJson = await _fetchOrderList();
+        final listJson = await _fetchOrderList(
+          cookies: cookies,
+          deadline: syncDeadline,
+        );
         if (_cancelled) return;
         if (listJson == null || listJson.isEmpty) {
           debugPrint('[PDD] Order list empty');
@@ -356,7 +447,7 @@ class PddH5Connector implements PlatformConnector {
           await _authStore.setExpired('pdd', false);
         }
 
-        final pendingCodes = <String, _PddOrder>{}; // orderSn -> order（优先深挖时间轴）
+        final pendingEntries = <({String orderSn, _PddOrder meta, bool localActive})>[];
         final handledOrderSns = <String>{};
         _cacheHits = 0;
 
@@ -394,15 +485,23 @@ class PddH5Connector implements PlatformConnector {
           final listTrace = parsed.package.description;
 
           // 仅在动态 TTL 保护期内且时间轴节点完整、轨迹未变时复用缓存。
-          // tip9：假完成不得吃「缓存里的 stale pickedUp」——会把启动自愈后的 transit 再抬回去。
+          // tip9：假完成不得吃「缓存里的 stale pickedUp」——会把启动自愈后的 transit 再抬回去；
+          // 但已由详情页官方轨迹核实确系签收（verifiedSigned）且本地无活跃证据的订单可复用缓存，避免每轮重复深挖超时。
           final cached = _timelineCache[orderSn];
-          final cacheUsable = cached != null &&
-              cached.timelineJson != null &&
+          final verifiedSignedHit = cached != null &&
+              cached.verifiedSigned &&
+              !localActive &&
               cached.isFresh() &&
-              cached.nodeCount >= 3 &&
-              listTrace.isNotEmpty &&
-              cached.latestTrace == listTrace;
+              cached.nodeCount >= 1;
+          final cacheUsable = verifiedSignedHit ||
+              (cached != null &&
+                  cached.timelineJson != null &&
+                  cached.isFresh() &&
+                  cached.nodeCount >= 3 &&
+                  listTrace.isNotEmpty &&
+                  cached.latestTrace == listTrace);
           final cacheIsStaleFakeComplete = cacheUsable &&
+              !verifiedSignedHit &&
               cached.status == PackageStatus.pickedUp &&
               local?.pickedUpAt == null &&
               (localActive || parsed.package.status == PackageStatus.pickedUp);
@@ -429,13 +528,29 @@ class PddH5Connector implements PlatformConnector {
           }
 
           // 优先同步时间轴：在运（在途/派件）、已购买（待发货）、到货（待取件）
-          pendingCodes[orderSn] = parsed.orderMeta;
+          pendingEntries.add((
+            orderSn: orderSn,
+            meta: parsed.orderMeta,
+            localActive: localActive,
+          ));
           handledOrderSns.add(orderSn);
         }
 
+        // 活跃包裹严格排在历史已完成订单之前，避免 20s 预算被旧单耗尽
+        pendingEntries.sort((a, b) => pddEnrichPriority(
+              a.meta.pkg,
+              localActive: a.localActive,
+            ).compareTo(pddEnrichPriority(
+              b.meta.pkg,
+              localActive: b.localActive,
+            )));
+        final pendingCodes = <String, _PddOrder>{
+          for (final e in pendingEntries) e.orderSn: e.meta,
+        };
+
         debugPrint('[PDD NewMode] 活跃在运/已购/到货包裹: ${pendingCodes.length}单需深挖时间轴, 缓存复用: $_cacheHits单');
 
-        yield* _enrichPending(pendingCodes);
+        yield* _enrichPending(pendingCodes, deadline: syncDeadline);
         if (_cancelled) return;
 
         // P44-e / tip9 / tip10(P44-g)：列表未吐出、或 enrich 失败未成功 yield 活跃态的假完成——扫尾。
@@ -464,8 +579,8 @@ class PddH5Connector implements PlatformConnector {
           handledOrderSns.add(orderSn);
           debugPrint('[PDD NewMode] P44 扫尾强制 enrich: ${packageIdForLog('PDD_$orderSn')}');
         }
-        if (orphanPending.isNotEmpty) {
-          yield* _enrichPending(orphanPending);
+        if (orphanPending.isNotEmpty && !pddEnrichBudgetExhausted(syncDeadline)) {
+          yield* _enrichPending(orphanPending, deadline: syncDeadline);
         }
         if (_lastIssue == null && !_cancelled) {
           _lastSyncSucceeded = true;
@@ -480,7 +595,9 @@ class PddH5Connector implements PlatformConnector {
         }
       }
     } finally {
-      _busy = false;
+      if (runId == _syncRunId) {
+        _busy = false;
+      }
     }
   }
 
@@ -501,6 +618,7 @@ class PddH5Connector implements PlatformConnector {
     if (cookies == null || cookies.trim().isEmpty) return null;
 
     _busy = true;
+    final runId = ++_syncRunId;
     _cancelled = false;
     try {
       await _injectCookies(cookies);
@@ -508,10 +626,10 @@ class PddH5Connector implements PlatformConnector {
       if (_controller == null) return null;
 
       _lastIssue = null;
-      final listJson = await _fetchOrderList();
+      final listJson = await _fetchOrderList(cookies: cookies);
 
-      // _fetchOrderList 命中登录页/424 时会置 _lastIssue 并落盘失效标记
-      if (_lastIssue != null) {
+      // 仅当明确命中登录页/424/40001 落盘失效时才判 expired；临时网络/超时归为 inconclusive（null）
+      if (_lastIssue != null && _lastIssue!.contains('登录态已失效')) {
         debugPrint('[PDD] keepAliveProbe: login expired');
         return const PddKeepAliveProbe.expired();
       }
@@ -525,11 +643,16 @@ class PddH5Connector implements PlatformConnector {
       debugPrint('[PDD] keepAliveProbe error: $e');
       return null;
     } finally {
-      _busy = false;
+      if (runId == _syncRunId) {
+        _busy = false;
+      }
     }
   }
 
-  Stream<Package> _enrichPending(Map<String, _PddOrder> pendingCodes) async* {
+  Stream<Package> _enrichPending(
+    Map<String, _PddOrder> pendingCodes, {
+    required DateTime deadline,
+  }) async* {
     // ── 阶段 2：优先获取时间轴，并由软件引擎推导货物状态、稳定性与同步周期 ──
     try {
       await _controller?.clearCache();
@@ -544,10 +667,38 @@ class PddH5Connector implements PlatformConnector {
     );
 
     final enrichSucceeded = <String>{};
+    final entries = pendingCodes.entries.toList();
     // P44-g+：逐单抓取、逐单 yield。串行下 executeAll 的批量屏障会让 P44 在途样例的修复
-    // 等到全部订单抓完才可见（12s 单腿超时内常表现为「仍已完成」）。
-    for (final entry in pendingCodes.entries) {
+    // 等到全部订单抓完才可见（单腿超时内常表现为「仍已完成」）。
+    for (var i = 0; i < entries.length; i++) {
       if (_cancelled) break;
+      if (pddEnrichBudgetExhausted(deadline)) {
+        final remaining = entries.length - i;
+        debugPrint(
+          '[PDD NewMode] 本轮同步时间预算已到，剩余 $remaining 单退回列表状态/延后补全',
+        );
+        for (var j = i; j < entries.length; j++) {
+          final remBase = entries[j].value.pkg;
+          final remLocal = _localPackageById(remBase.id);
+          if (!remBase.status.isCompleted) {
+            // 活跃包裹退回列表态输出，确保不丢单
+            yield remBase;
+          } else {
+            final recovered = PddFalsePickupHeal.recoverAfterEnrichFailure(
+              local: remLocal,
+              listBase: remBase,
+            );
+            if (recovered != null) {
+              yield recovered;
+            } else if (remLocal == null) {
+              yield remBase;
+            }
+          }
+        }
+        break;
+      }
+
+      final entry = entries[i];
       final orderSn = entry.key;
       final base = entry.value.pkg;
       final detail = await executor.execute(
@@ -631,13 +782,20 @@ class PddH5Connector implements PlatformConnector {
         debugPrint('[PDD NewMode] P44 coerce yield ${packageIdForLog('PDD_$orderSn')} ${derivedStatus.label} → ${yieldStatus.label}');
       }
 
+      final isVerifiedSigned = yieldStatus == PackageStatus.pickedUp &&
+          (staleListCompletion ||
+              (events.isNotEmpty &&
+                  newestAction == LogisticsNodeAction.signed));
       _timelineCache[orderSn] = _TimelineCache(
         base.description,
         cachedTimeline,
         effectiveDescription,
         status: yieldStatus,
         nodeCount: _timelineNodeCount(cachedTimeline),
-        recommendedSyncInterval: syncInterval,
+        recommendedSyncInterval: isVerifiedSigned
+            ? const Duration(hours: 12)
+            : syncInterval,
+        verifiedSigned: isVerifiedSigned,
       );
 
       enrichSucceeded.add(orderSn);
@@ -730,8 +888,10 @@ class PddH5Connector implements PlatformConnector {
   }
 
   /// 轮询等待页面与 JS 运行时就绪（document 完成 + fetch 可用），再留一小段 SDK 初始化时间
-  Future<void> _awaitPageInteractive() async {
-    final deadline = DateTime.now().add(const Duration(seconds: 4));
+  Future<void> _awaitPageInteractive({
+    Duration timeout = const Duration(milliseconds: 3500),
+  }) async {
+    final deadline = DateTime.now().add(timeout);
     var ready = false;
     while (DateTime.now().isBefore(deadline)) {
       if (_cancelled) return;
@@ -852,39 +1012,60 @@ class PddH5Connector implements PlatformConnector {
   }
 
   /// 阶段 1：在页面上下文内 fetch 订单列表（结果不可用时自动重试）
-  Future<String?> _fetchOrderList() async {
+  Future<String?> _fetchOrderList({
+    required String cookies,
+    DateTime? deadline,
+  }) async {
     final controller = _controller;
     if (controller == null || _cancelled) return null;
 
-    // 优化：若当前 WebView 已停留在拼多多站点内，优先直接发起 API fetch，免去整页重新加载
-    try {
-      final currentUrl = await controller.currentUrl();
-      if (_cancelled) return null;
-      if (currentUrl != null && currentUrl.contains('yangkeduo.com')) {
-        final quickRaw = await _runOrderListFetch();
+    final dartUid = extractPddUidFromCookieString(cookies);
+
+    // 优化：仅在上一轮正常结束且当前 WebView 正停留在 orders.html 时走快速路径，
+    // 避免上一轮超时停在 order.html/空白页时白白空等
+    if (!_lastSyncAborted) {
+      try {
+        final currentUrl = await controller.currentUrl();
         if (_cancelled) return null;
-        if (quickRaw != null &&
-            quickRaw.trimLeft().startsWith('{') &&
-            quickRaw.length > 100 &&
-            !quickRaw.contains('"error"')) {
-          debugPrint('[PDD] Fast order list fetch hit (len=${quickRaw.length})');
-          return quickRaw;
+        final uri = currentUrl == null ? null : Uri.tryParse(currentUrl);
+        final onOrdersPage = uri != null &&
+            uri.host.contains('yangkeduo.com') &&
+            uri.path.contains('orders.html');
+        if (onOrdersPage) {
+          final quickRaw = await _runOrderListFetch(
+            dartUid: dartUid,
+            timeout: const Duration(seconds: 4),
+          );
+          if (_cancelled) return null;
+          if (quickRaw != null && _isUsableOrderListJson(quickRaw)) {
+            debugPrint('[PDD] Fast order list fetch hit (len=${quickRaw.length})');
+            return quickRaw;
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
     if (_cancelled) return null;
     await controller.loadRequest(Uri.parse('https://mobile.yangkeduo.com/orders.html'));
+    _lastSyncAborted = false;
     if (_cancelled) return null;
     // 轮询等待页面与 JS 运行时就绪
     await _awaitPageInteractive();
     if (_cancelled) return null;
 
+    String? lastFailureHint;
     for (var attempt = 1; attempt <= 2; attempt++) {
       if (_cancelled) return null;
-      final raw = await _runOrderListFetch();
+      if (attempt > 1 && deadline != null && pddEnrichBudgetExhausted(deadline)) {
+        break;
+      }
+      final raw = await _runOrderListFetch(
+        dartUid: dartUid,
+        timeout: const Duration(seconds: 6),
+      );
       if (_cancelled) return null;
       if (raw == null) {
+        lastFailureHint = '拼多多订单列表加载超时，已保留旧数据';
         debugPrint('[PDD] order list attempt $attempt timeout');
       } else {
         var s = raw;
@@ -893,25 +1074,60 @@ class PddH5Connector implements PlatformConnector {
             s = jsonDecode(s) as String;
           } catch (_) {}
         }
-        // 被重定向到登录页 → 登录态失效，立即停止重试并上报
-        if (s.contains('login.html') || s.contains('HTTPSTATUS:424')) {
+        // 被重定向到登录页或返回 424 / 40001 → 登录态失效，立即停止重试并上报
+        if (s.contains('login.html') ||
+            s.contains('HTTPSTATUS:424') ||
+            s.startsWith('APIERR:40001')) {
           _lastIssue = '拼多多登录态已失效，请在「设置」中重新登录';
           await _authStore.setExpired('pdd', true);
           debugPrint('[PDD] session expired (status/redirect detected)');
           return null;
         }
-        if (s.trimLeft().startsWith('{') && s.length > 100 && !s.contains('"error"')) {
+        // 触发拼多多 H5 安全滑块/验证码（54001 或跳转验证页）→ 提示进内置页过验证，不误标掉线
+        if (s.startsWith('APIERR:54001') ||
+            s.contains('verify') ||
+            s.contains('captcha')) {
+          _lastIssue = '拼多多触发安全验证，请点击「打开拼多多」完成验证后重试';
+          debugPrint('[PDD] risk control verification required: $s');
+          return null;
+        }
+        if (_isUsableOrderListJson(s)) {
           return s;
+        }
+        if (s.startsWith('HTTPSTATUS:')) {
+          final code = s.substring('HTTPSTATUS:'.length).split('|').first;
+          lastFailureHint = '拼多多订单接口暂时异常（HTTP $code），已保留旧数据';
+        } else if (s.startsWith('APIERR:')) {
+          final code = s.substring('APIERR:'.length).split('|').first;
+          lastFailureHint = '拼多多订单接口返回错误（$code），已保留旧数据';
+        } else if (s.startsWith('FETCHERR:') || s.startsWith('JSERR:')) {
+          lastFailureHint = '拼多多页面网络请求异常，已保留旧数据';
+        } else {
+          lastFailureHint = '拼多多订单列表返回异常，已保留旧数据';
         }
         debugPrint('[PDD] order list attempt $attempt unusable (len=${s.length})');
       }
       if (_cancelled) return null;
       await Future.delayed(const Duration(milliseconds: 300));
     }
+    if (lastFailureHint != null && _lastIssue == null && !_cancelled) {
+      _lastIssue = lastFailureHint;
+    }
     return null;
   }
 
-  Future<String?> _runOrderListFetch() async {
+  static bool _isUsableOrderListJson(String s) {
+    final trimmed = s.trimLeft();
+    if (!trimmed.startsWith('{') || trimmed.contains('"error"')) return false;
+    if (trimmed.length > 100) return true;
+    // 允许真正 0 笔订单的成功空列表响应
+    return trimmed.contains('"orders"') && trimmed.contains('"ok":true');
+  }
+
+  Future<String?> _runOrderListFetch({
+    String dartUid = '',
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
     final controller = _controller;
     if (controller == null || _cancelled) return null;
 
@@ -924,9 +1140,11 @@ class PddH5Connector implements PlatformConnector {
 (function(){
   function report(t){ try { PddBridge.postMessage('$gen|' + String(t)); } catch(e) {} }
   try {
-    var uid = '';
-    var m = document.cookie.match(/(?:pdd_user_id|pdduid)=([^;]+)/);
-    if (m) uid = m[1];
+    var uid = '$dartUid';
+    if (!uid) {
+      var m = document.cookie.match(/(?:pdd_user_id|pdduid)=([^;]+)/);
+      if (m) uid = m[1];
+    }
     var url1 = '/proxy/api/api/aristotle/order_list_v4?pdduid=' + uid + '&page=1&type=all';
     fetch(url1, {credentials: 'include'})
       .then(function(r1){
@@ -935,6 +1153,11 @@ class PddH5Connector implements PlatformConnector {
       })
       .then(function(d1){
         if (!d1) return;
+        var errCode = d1.error_code || d1.errorCode || 0;
+        if (errCode) {
+          report('APIERR:' + errCode + '|' + (d1.error_msg || d1.errorMsg || '') + '|' + location.href);
+          return;
+        }
         var orders = d1.orders || (d1.result && d1.result.orders) || [];
         if (orders.length >= 10) {
           // 第一页满 10 条时，延迟 300ms 平滑获取第 2 页，避免触发 429 风控
@@ -943,18 +1166,18 @@ class PddH5Connector implements PlatformConnector {
             fetch(url2, {credentials: 'include'})
               .then(function(r2){ return r2.ok ? r2.json() : null; })
               .then(function(d2){
-                if (d2) {
+                if (d2 && !(d2.error_code || d2.errorCode)) {
                   var orders2 = d2.orders || (d2.result && d2.result.orders) || [];
                   orders = orders.concat(orders2);
                 }
-                report(JSON.stringify({orders: orders}));
+                report(JSON.stringify({orders: orders, ok: true}));
               })
               .catch(function(){
-                report(JSON.stringify({orders: orders}));
+                report(JSON.stringify({orders: orders, ok: true}));
               });
           }, 300);
         } else {
-          report(JSON.stringify({orders: orders}));
+          report(JSON.stringify({orders: orders, ok: true}));
         }
       })
       .catch(function(e){ report('FETCHERR:' + String(e)); });
@@ -970,7 +1193,7 @@ class PddH5Connector implements PlatformConnector {
     }
 
     try {
-      final raw = await completer.future.timeout(const Duration(seconds: 10));
+      final raw = await completer.future.timeout(timeout);
       if (identical(_bridgeCompleter, completer)) _bridgeCompleter = null;
       if (_cancelled || raw.isEmpty) return null;
       return raw;
@@ -1101,17 +1324,19 @@ class PddH5Connector implements PlatformConnector {
       final orderText = await _domText();
 
       // 判断该包裹是否已签收/已完成。
-      // tip9：列表/Hive 假 pickedUp（无用户 pickedUpAt）不得当完成短路——必须深挖轨迹页，
-      // 否则 order.html 轨迹残缺时 enrich 仍吐 pickedUp，P44 在途样例回滚失败。
+      // tip9：列表/Hive 假 pickedUp（无用户 pickedUpAt）不得仅靠列表标签短路，
+      // 但若 order.html 的 window.rawData 已给出明确官方签收且最新轨迹确系签收，
+      // 即可直接复用官方轨迹、跳过耗时的 goods_express 深挖。
       final localForDig = base == null ? null : _localPackageById(base.id);
       final fakePickedUp = base?.status == PackageStatus.pickedUp &&
           localForDig?.pickedUpAt == null;
-      final isCompleted = !fakePickedUp &&
-          (base?.status == PackageStatus.pickedUp ||
-              base?.status == PackageStatus.archived ||
-              base?.status == PackageStatus.rejected ||
-              rawData?['pddStatus'] == 'SIGNED' ||
-              rawData?['pddStatusDesc'] == '已签收');
+      final isCompleted = shouldSkipPddExpressDeepDive(
+        fakePickedUp: fakePickedUp,
+        baseStatus: base?.status,
+        pddStatus: (rawData?['pddStatus'] as String?) ?? '',
+        pddStatusDesc: (rawData?['pddStatusDesc'] as String?) ?? '',
+        rawTraces: rawTraces,
+      );
 
       String deep = '';
       bool navigated = false;
@@ -1868,6 +2093,9 @@ class _TimelineCache {
   /// 软件依据时间轴稳定性推导出的建议下次同步时间间隔
   final Duration recommendedSyncInterval;
 
+  /// 是否已由订单详情页官方轨迹核实确系签收（用于避免每轮重复深挖历史已完成订单）
+  final bool verifiedSigned;
+
   _TimelineCache(
     this.latestTrace,
     this.timelineJson,
@@ -1876,6 +2104,7 @@ class _TimelineCache {
     this.status = PackageStatus.transit,
     this.nodeCount = 0,
     this.recommendedSyncInterval = const Duration(minutes: 30),
+    this.verifiedSigned = false,
   }) : cachedAt = cachedAt ?? DateTime.now();
 
   /// 基于时间轴稳定性动态推导的新鲜度判定

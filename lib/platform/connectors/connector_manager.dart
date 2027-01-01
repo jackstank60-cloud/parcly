@@ -4,6 +4,7 @@ library;
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../core/models/package.dart';
 import '../../core/models/package_status.dart';
 import '../../ui/providers/package_provider.dart';
 import 'platform_connector.dart';
@@ -179,11 +180,17 @@ class ConnectorManager {
       final futures = connectors.map((connector) async {
         final cw = Stopwatch()..start();
         var completed = false;
+        StreamSubscription<Package>? sub;
+        Timer? legTimer;
         try {
-          // P42-b：单腿硬超时；只结束本平台 future，不取消其它平台
-          await (() async {
-            await for (final package in connector.streamSync()) {
-              if (!PlatformAuthStore().isBlacklisted(package.id, trackingNumber: package.trackingNumber)) {
+          // P42-b：单腿硬超时；只结束本平台 future，不取消其它平台，并显式取消订阅避免泄漏
+          final legCompleter = Completer<void>();
+          sub = connector.streamSync().listen(
+            (package) {
+              if (!PlatformAuthStore().isBlacklisted(
+                package.id,
+                trackingNumber: package.trackingNumber,
+              )) {
                 notifier.addPackage(package);
                 newCount++;
                 if (package.status == PackageStatus.delivering ||
@@ -192,15 +199,38 @@ class ConnectorManager {
                   triggerEarly();
                 }
               }
+            },
+            onError: (Object error, StackTrace stack) {
+              if (!legCompleter.isCompleted) {
+                legCompleter.completeError(error, stack);
+              }
+            },
+            onDone: () {
+              if (!legCompleter.isCompleted) {
+                legCompleter.complete();
+              }
+            },
+            cancelOnError: true,
+          );
+          legTimer = Timer(legTimeout, () {
+            if (!legCompleter.isCompleted) {
+              legCompleter.completeError(
+                TimeoutException(
+                  '${connector.platformId} sync timed out',
+                  legTimeout,
+                ),
+              );
             }
-          })().timeout(legTimeout);
+          });
+          await legCompleter.future;
           completed = true;
         } on TimeoutException {
           debugPrint(
             '[ConnectorManager] ${connector.platformId} sync timed out '
             '(${legTimeout.inMilliseconds}ms)',
           );
-          // 超时只结束 Future 不会取消 stream，显式通知连接器停手
+          // 显式取消流订阅并通知连接器停手，防止旧流继续占着 _busy
+          unawaited(sub?.cancel());
           try {
             await connector.cancelSync();
           } catch (_) {}
@@ -212,6 +242,7 @@ class ConnectorManager {
           }
         } catch (e, stack) {
           debugPrint('[ConnectorManager] Error syncing ${connector.platformId}: ${e.runtimeType}\n$stack');
+          unawaited(sub?.cancel());
           try {
             await connector.cancelSync();
           } catch (_) {}
@@ -221,6 +252,7 @@ class ConnectorManager {
             _lastIssue = _lastIssue == null ? msg : '$_lastIssue；$msg';
           }
         } finally {
+          legTimer?.cancel();
           cw.stop();
           triggerEarly();
           debugPrint('[ConnectorManager] ${connector.platformId} sync took ${cw.elapsedMilliseconds}ms');
