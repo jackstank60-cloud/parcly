@@ -98,7 +98,11 @@ bool isPddNonExpressOrderSn(String value) {
   return upper.startsWith('PO-') || upper.startsWith('PDD_PO-');
 }
 
-/// 判断是否为拼多多幽灵/占位包裹卡片（父单 `PO-` 或既无商品名、无快递公司、无运单号、无轨迹的空壳卡）。
+/// 判断是否为拼多多幽灵/非快递占位卡片：
+/// 1) 父单 `PO-`（组合父单 / 多多买菜父单）；
+/// 2) 空壳占位卡（无商品名、无运单号、无快递公司、无轨迹）；
+/// 3) 非「待发货」却既无真实快递单号、无快递公司、又无任何轨迹/取件码/驿站的「运送中」卡
+///    （典型为多多买菜社区自提单、本地生活/虚拟单被误兜底成 transit）。
 /// 用于同步入库拦截与 Hive 启动自愈清理。
 bool isPddPhantomPackage(Package pkg) {
   if (pkg.platform != 'pdd') return false;
@@ -116,11 +120,21 @@ bool isPddPhantomPackage(Package pkg) {
   final hasNoTrace =
       pkg.description.trim().isEmpty &&
       (pkg.rawTimelineJson == null || pkg.rawTimelineJson!.trim().isEmpty) &&
-      pkg.pickupCode.trim().isEmpty;
-  return hasNoRealTracking &&
+      pkg.pickupCode.trim().isEmpty &&
+      (pkg.stationName == null || pkg.stationName!.trim().isEmpty);
+  if (hasNoRealTracking &&
       hasDefaultName &&
       pkg.courier == CourierType.other &&
-      hasNoTrace;
+      hasNoTrace) {
+    return true;
+  }
+  if (pkg.status == PackageStatus.transit &&
+      hasNoRealTracking &&
+      pkg.courier == CourierType.other &&
+      hasNoTrace) {
+    return true;
+  }
+  return false;
 }
 
 /// 拼多多详情补全优先级（数值越小越优先）：
@@ -842,8 +856,7 @@ class PddH5Connector implements PlatformConnector {
         verifiedSigned: isVerifiedSigned,
       );
 
-      enrichSucceeded.add(orderSn);
-      yield base.copyWith(
+      final outPkg = base.copyWith(
         courier: detail.courier != CourierType.other ? detail.courier : base.courier,
         trackingNumber: detail.trackingNo.isNotEmpty ? detail.trackingNo : base.trackingNumber,
         pickupCode: detail.pickupCode.isNotEmpty ? detail.pickupCode : base.pickupCode,
@@ -853,6 +866,13 @@ class PddH5Connector implements PlatformConnector {
         status: yieldStatus, // derive 为准；假完成 + 本地活跃证据时 coerce 回滚
         rawTimelineJson: cachedTimeline,
       );
+      if (isPddPhantomPackage(outPkg)) {
+        debugPrint('[PDD NewMode] 跳过无物流信息非快递订单: ${packageIdForLog('PDD_$orderSn')}');
+        continue;
+      }
+
+      enrichSucceeded.add(orderSn);
+      yield outPkg;
     }
     if (enrichSucceeded.length < pendingCodes.length) {
       debugPrint('[PDD NewMode] P44 enrich 成功 ${enrichSucceeded.length}/${pendingCodes.length}（失败已走本地自愈）');
@@ -1366,6 +1386,22 @@ class PddH5Connector implements PlatformConnector {
       final t2 = sw.elapsedMilliseconds;
 
       final orderText = await _domText();
+
+      // 多多买菜 / 到店核销 / 社区团购自提单没有快递运单与物流轨迹，直接跳过，不误当成在途快递
+      final noRawExpress = rawTrackingNo.isEmpty &&
+          rawShippingName.isEmpty &&
+          (rawTraces == null || rawTraces.isEmpty);
+      if (noRawExpress &&
+          (orderText.contains('多多买菜') ||
+              orderText.contains('团长自提') ||
+              orderText.contains('次日自提') ||
+              orderText.contains('已提货') ||
+              orderText.contains('待提货') ||
+              orderText.contains('到店核销') ||
+              orderText.contains('核销码'))) {
+        debugPrint('[PDD] 跳过多多买菜/非快递自提订单详情: ${packageIdForLog('PDD_$orderSn')}');
+        return null;
+      }
 
       // 判断该包裹是否已签收/已完成。
       // tip9：列表/Hive 假 pickedUp（无用户 pickedUpAt）不得仅靠列表标签短路，
@@ -2032,15 +2068,26 @@ class PddH5Connector implements PlatformConnector {
       addedAt: DateTime.now(),
     );
 
-    // 若订单已退款/关闭/未付款/拼团中/多多买菜，但不存在真实物理运单号，则过滤掉
+    // 若订单已退款/关闭/未付款/拼团中/多多买菜/社区自提，但不存在真实物理运单号，则过滤掉
+    final parentOrderSn = _firstString(o, const ['parent_order_sn', 'parentOrderSn']);
+    final mallOrBiz = _firstStringDeep(o, const [
+      'mall_name', 'mallName', 'biz_type_desc', 'order_type_desc', 'group_order_desc',
+    ], 3);
     const nonExpressPrompts = [
       '退款', '已关闭', '取消', '待付款', '未付款', '未支付', '待支付',
-      '待分享', '拼团中', '待成团', '拼单中', '多多买菜', '已核销', '充值成功',
+      '待分享', '拼团中', '待成团', '拼单中', '多多买菜', '买菜',
+      '已提货', '待提货', '已自提', '提货成功', '次日自提',
+      '已核销', '充值成功',
     ];
+    final combinedForNonExpress = '$allText $mallOrBiz';
+    final isFromPoParent = isPddNonExpressOrderSn(parentOrderSn);
     final isNonExpress = nonExpressPrompts.any(statusPrompt.contains) ||
-        allText.contains('多多买菜') ||
-        allText.contains('团长自提') ||
-        allText.contains('到店核销');
+        combinedForNonExpress.contains('多多买菜') ||
+        combinedForNonExpress.contains('团长自提') ||
+        combinedForNonExpress.contains('自提点提货') ||
+        combinedForNonExpress.contains('次日自提') ||
+        combinedForNonExpress.contains('到店核销') ||
+        (isFromPoParent && courier == CourierType.other);
     final isFiltered = isNonExpress && !hasActiveTracking;
 
     // 区分「明确活跃包裹」与「因裸已完成/待评价/空文案触发兜底 transit 的待核实项」
@@ -2085,29 +2132,40 @@ class PddH5Connector implements PlatformConnector {
     const orderKeys = ['order_sn', 'orderSn', 'order_id', 'mall_order_sn', 'order_no'];
     const trackKeys = ['tracking_number', 'tracking_no', 'mail_no', 'mailNo', 'express_no', 'logistics_no'];
 
-    void walk(dynamic node) {
+    void walk(dynamic node, {bool insidePoParent = false}) {
       if (node is Map) {
         final m = node.cast<String, dynamic>();
         final directSn = _firstString(m, orderKeys);
-        // 组合支付父单 / 多多买菜父单（PO-...）本身不是快递包裹，跳过外壳并继续深入提取其真实子单
+        // 组合支付父单 / 多多买菜父单（PO-...）本身不是快递包裹：
+        // 默认整棵跳过，避免把多多买菜子单误拆成普通快递；仅当子单显式携带真实快递单号或承运商时才放行
         if (isPddNonExpressOrderSn(directSn)) {
           for (final v in m.values) {
-            walk(v);
+            walk(v, insidePoParent: true);
           }
           return;
         }
-        final isOrder = directSn.isNotEmpty ||
-            trackKeys.any((k) => m[k] is String || m[k] is num);
+        final directTrack = _firstString(m, trackKeys);
+        final isOrder = directSn.isNotEmpty || directTrack.isNotEmpty;
         if (isOrder) {
+          if (insidePoParent) {
+            final hasRealExpressTrack = directTrack.isNotEmpty &&
+                directTrack != directSn &&
+                !isPddNonExpressOrderSn(directTrack);
+            final hasKnownCourier = _resolveCourier(m, trackingNo: directTrack) !=
+                CourierType.other;
+            if (!hasRealExpressTrack && !hasKnownCourier) {
+              return;
+            }
+          }
           result.add(m);
         } else {
           for (final v in m.values) {
-            walk(v);
+            walk(v, insidePoParent: insidePoParent);
           }
         }
       } else if (node is List) {
         for (final v in node) {
-          walk(v);
+          walk(v, insidePoParent: insidePoParent);
         }
       }
     }

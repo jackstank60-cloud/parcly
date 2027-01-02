@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
+import 'package:pickup_app/core/engine/logistics_status_engine.dart';
 import 'package:pickup_app/platform/connectors/connector_manager.dart';
 import 'package:pickup_app/platform/connectors/pdd_connector.dart';
 import 'package:pickup_app/platform/connectors/platform_connector.dart';
@@ -12,6 +13,7 @@ import 'package:pickup_app/platform/storage/hive_adapters.dart';
 import 'package:pickup_app/platform/storage/hive_package.dart';
 import 'package:pickup_app/platform/sync/sync_history_manager.dart';
 import 'package:pickup_app/ui/providers/package_provider.dart';
+import 'package:pickup_app/ui/screens/cainiao/cainiao_station_web_screen.dart';
 
 Package _makePkg(PackageStatus status, {String id = 'PDD_990101-000000000000001'}) {
   return Package(
@@ -223,7 +225,7 @@ void main() {
       expect(manager.lastIssue, contains('拼多多'));
     });
 
-    test('Hive 启动自愈自动清理已落库的 PO- 父单幽灵卡并保留真实快递单', () async {
+    test('Hive 启动自愈自动清理已落库的 PO- 父单与多多买菜无物流卡，保留真实快递单与待发货单', () async {
       final box = Hive.box<HivePackage>(kPackagesBox);
       await box.add(
         HivePackage.fromPackage(
@@ -235,6 +237,38 @@ void main() {
             urgency: UrgencyLevel.normal,
             status: PackageStatus.transit,
             addedAt: DateTime(2026, 11, 1),
+            platform: 'pdd',
+          ),
+        ),
+      );
+      // 多多买菜子单误入 Hive：有商品名，但无快递公司、无真实运单号、无轨迹却标成运送中
+      await box.add(
+        HivePackage.fromPackage(
+          Package(
+            id: 'PDD_990101-000000000000010',
+            trackingNumber: '990101-000000000000010',
+            courier: CourierType.other,
+            goodsName: '示例四川春见耙耙柑小果',
+            description: '',
+            urgency: UrgencyLevel.normal,
+            status: PackageStatus.transit,
+            addedAt: DateTime(2026, 11, 1),
+            platform: 'pdd',
+          ),
+        ),
+      );
+      // 合法待发货单：尚未有运单号但 status 为 pendingShipment，应保留
+      await box.add(
+        HivePackage.fromPackage(
+          Package(
+            id: 'PDD_990101-000000000000011',
+            trackingNumber: '990101-000000000000011',
+            courier: CourierType.other,
+            goodsName: '示例待发货商品',
+            description: '',
+            urgency: UrgencyLevel.normal,
+            status: PackageStatus.pendingShipment,
+            addedAt: DateTime(2026, 11, 2),
             platform: 'pdd',
           ),
         ),
@@ -259,7 +293,10 @@ void main() {
       addTearDown(freshContainer.dispose);
       final loaded = freshContainer.read(packageListProvider);
 
-      expect(loaded.map((p) => p.id).toList(), ['PDD_990101-000000000000002']);
+      expect(
+        loaded.map((p) => p.id).toSet(),
+        {'PDD_990101-000000000000002', 'PDD_990101-000000000000011'},
+      );
       // 再次通过 addPackage 注入 PO- 卡也应被拦截
       freshContainer.read(packageListProvider.notifier).addPackage(
             Package(
@@ -274,13 +311,13 @@ void main() {
             ),
           );
       expect(
-        freshContainer.read(packageListProvider).map((p) => p.id).toList(),
-        ['PDD_990101-000000000000002'],
+        freshContainer.read(packageListProvider).map((p) => p.id).toSet(),
+        {'PDD_990101-000000000000002', 'PDD_990101-000000000000011'},
       );
     });
   });
 
-  group('PDD 非快递父单 PO- 与空壳占位卡过滤', () {
+  group('PDD 非快递父单 PO-、多多买菜子单与空壳占位卡过滤', () {
     final connector = PddH5Connector();
 
     test('PO- 前缀被识别为非快递父单，普通数字单号不受影响', () {
@@ -290,13 +327,17 @@ void main() {
       expect(isPddNonExpressOrderSn('990101-000000000000001'), isFalse);
     });
 
-    test('_extractOrders 跳过 PO- 外壳并继续提取其内部真实子单', () {
+    test('_extractOrders 丢弃 PO- 多多买菜无快递子单，仅放行显式带快递单号/承运商的子单', () {
       final raw = jsonEncode({
         'orders': [
           {
             'order_sn': 'PO-990101-000000000000001',
-            'order_goods': [
-              {'goods_id': 1001, 'goods_name': '示例蔬菜'},
+            'sub_orders': [
+              {
+                'order_sn': '990101-000000000000012',
+                'goods_name': '示例耙耙柑小果',
+                'order_status_prompt': '已提货',
+              },
             ],
           },
           {
@@ -304,6 +345,8 @@ void main() {
             'sub_orders': [
               {
                 'order_sn': '990101-000000000000003',
+                'tracking_number': 'JT0000000000001',
+                'shipping_name': '极兔速递',
                 'goods_name': '示例牙膏套装',
                 'order_status_prompt': '待收货',
                 'tracking_desc': '您的快件离开【示例南转运中心】，已发往【示例北转运中心】',
@@ -315,6 +358,13 @@ void main() {
       final extracted = connector.extractOrdersForTest(raw);
       expect(extracted, hasLength(1));
       expect(extracted.single['order_sn'], '990101-000000000000003');
+    });
+
+    test('已提货/已自提属于严格签收标签，且菜鸟身份码脚本与地址有效', () {
+      expect(LogisticsStatusEngine.isStrictOrderSignedLabel('已提货'), isTrue);
+      expect(LogisticsStatusEngine.isStrictOrderSignedLabel('已自提'), isTrue);
+      expect(kCainiaoStationHomeUrl, contains('pages-fast.m.taobao.com'));
+      expect(buildCainiaoIdentityCodeClickScript(), contains('身份码'));
     });
 
     test('_parseOrder 丢弃 PO-、空壳对象、待付款/拼团中/多多买菜订单', () {

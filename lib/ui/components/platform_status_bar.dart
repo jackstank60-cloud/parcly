@@ -13,6 +13,7 @@ import '../theme/glass_tokens.dart';
 import '../theme/motion.dart';
 import '../providers/douyin_capture_provider.dart';
 import '../providers/platform_auth_status_provider.dart';
+import '../screens/cainiao/cainiao_station_web_screen.dart';
 import '../screens/douyin/douyin_config_sheet.dart';
 import '../screens/login/platform_login_flow.dart';
 import '../screens/pdd/pdd_web_screen.dart';
@@ -355,6 +356,23 @@ class _PlatformChip extends ConsumerWidget {
                   },
                 ),
               ),
+              if (info.id == 'taobao') ...[
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    icon: const Icon(Icons.qr_code_2_rounded, size: 18),
+                    label: const Text('打开菜鸟驿站 · 出示身份码'),
+                    onPressed: () {
+                      Navigator.pop(sheetContext);
+                      CainiaoStationWebScreen.open(
+                        context,
+                        autoOpenIdentityCode: true,
+                      );
+                    },
+                  ),
+                ),
+              ],
               if (info.id == 'pdd' && status == PlatformAuthStatus.syncFailed) ...[
                 const SizedBox(height: 10),
                 SizedBox(

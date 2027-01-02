@@ -26,6 +26,7 @@ import '../../../platform/connectors/connector_manager.dart';
 import '../../../platform/sync/background_sync_service.dart';
 import '../../../platform/notification/notification_adapter.dart';
 import '../../../platform/keep_alive/keep_alive_controller.dart';
+import '../../../platform/storage/platform_auth_store.dart';
 import '../../components/glass_backdrop.dart';
 import '../../components/glass_surface.dart';
 import '../../theme/glass_tokens.dart';
@@ -34,6 +35,7 @@ import '../../constants/app_constants.dart';
 import '../../providers/douyin_capture_provider.dart';
 import '../../providers/platform_auth_status_provider.dart';
 import '../../theme/motion.dart';
+import '../cainiao/cainiao_station_web_screen.dart';
 import '../douyin/douyin_config_sheet.dart';
 import '../login/platform_login_flow.dart';
 import '../settings/settings_screen.dart';
@@ -315,6 +317,9 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
                       ),
                     ),
 
+                  // 菜鸟驿站身份码快捷入口（复用淘宝登录态，一键出示身份码 / 查取件码）
+                  SliverToBoxAdapter(child: _buildCainiaoEntry()),
+
                   // 拼多多内置商城：全页唯一入口
                   SliverToBoxAdapter(child: _buildPddEntry()),
 
@@ -592,6 +597,98 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
   /// 品牌红只用在图标上（非文字元素）；文案全部走令牌。
   /// 原先 11px 红字压 8% 红底只有 3.80:1，且"免App防互踢"这种微型标签
   /// 读起来像补丁 —— 现在并进说明句里。
+  Future<void> _openCainiaoStation() async {
+    HapticFeedback.lightImpact();
+    final store = PlatformAuthStore();
+    if (!store.isBound('taobao')) {
+      final ok = await openPlatformLogin(
+        context,
+        ref,
+        platform: 'taobao',
+        displayName: '淘宝 / 天猫',
+        brandColor: const Color(0xFFFF5000),
+      );
+      if (!ok || !mounted) return;
+    }
+    if (!mounted) return;
+    await CainiaoStationWebScreen.open(
+      context,
+      autoOpenIdentityCode: true,
+    );
+  }
+
+  Widget _buildCainiaoEntry() {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(
+        AppSpacing.xl,
+        0,
+        AppSpacing.xl,
+        AppSpacing.sm,
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: _openCainiaoStation,
+          borderRadius: GlassTokens.radiusContentAll,
+          child: LightGlassSurface(
+            padding: const EdgeInsets.symmetric(
+              horizontal: AppSpacing.md,
+              vertical: AppSpacing.md,
+            ),
+            borderRadius: GlassTokens.radiusContentAll,
+            borderColor: const Color(0xFF1677FF).withValues(alpha: 0.28),
+            child: Row(
+              children: [
+                Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF1677FF),
+                    borderRadius: AppRadius.xsAll,
+                  ),
+                  child: const Icon(
+                    Icons.qr_code_2_rounded,
+                    color: Colors.white,
+                    size: 20,
+                  ),
+                ),
+                const SizedBox(width: AppSpacing.md),
+                const Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '菜鸟驿站 · 身份码',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: AppColors.textPrimary,
+                        ),
+                      ),
+                      SizedBox(height: AppSpacing.xxs),
+                      Text(
+                        '一键出示菜鸟身份码扫码取件，也可查询隐藏取件码',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Icon(
+                  Icons.chevron_right_rounded,
+                  size: 18,
+                  color: AppColors.textSecondary,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildPddEntry() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(
